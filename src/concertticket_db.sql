@@ -1,6 +1,8 @@
+
 CREATE SCHEMA IF NOT EXISTS ConcertTicketDB;
 USE ConcertTicketDB;
 
+DROP VIEW IF EXISTS event_tickets;
 DROP VIEW IF EXISTS tier_summary;
 DROP VIEW IF EXISTS loyalty;
 DROP PROCEDURE IF EXISTS Get_Customer_Bookings;
@@ -31,8 +33,10 @@ capacity INT,
 fixed_cost DECIMAL(12, 2)
 );
 
+-- concert_id is AUTO_INCREMENT: the website adds events without typing an id.
+-- (Rows inserted below with explicit ids are fine; the counter continues after the highest one.)
 CREATE TABLE Concert (
-concert_id INT PRIMARY KEY,
+concert_id INT AUTO_INCREMENT PRIMARY KEY,
 concert_date DATE NOT NULL,
 start_time TIME NOT NULL,
 sold_out BOOLEAN DEFAULT FALSE,
@@ -61,17 +65,21 @@ payment_method VARCHAR(100),
 customer_id INT NOT NULL,
 FOREIGN KEY (customer_id) REFERENCES Customer(customer_id));
 
+-- ticket_id is AUTO_INCREMENT (the website creates tickets without typing ids).
+-- seat_num may be NULL: Regular and VIP tickets made by the website leave it empty,
+-- and every Floor ticket uses the seat "FLOOR".
+-- The old UNIQUE (concert_id, seat_num) rule was removed because many Floor tickets
+-- for one concert now share the seat "FLOOR".
 CREATE TABLE Ticket (
-ticket_id INT PRIMARY KEY,
+ticket_id INT AUTO_INCREMENT PRIMARY KEY,
 seat_type VARCHAR(100) NOT NULL,
-seat_num VARCHAR(100) NOT NULL,
+seat_num VARCHAR(100) NULL,
 price DECIMAL(10, 2) NOT NULL,
 ticket_status VARCHAR(100) NOT NULL,
 booking_id INT,
 concert_id INT NOT NULL,
 FOREIGN KEY (booking_id) REFERENCES Booking(booking_id),
-FOREIGN KEY (concert_id) REFERENCES Concert(concert_id),
-UNIQUE (concert_id, seat_num));
+FOREIGN KEY (concert_id) REFERENCES Concert(concert_id));
 
 
 
@@ -141,8 +149,8 @@ INSERT INTO Ticket VALUES
 (62033, 'Regular', 'B2402', 45.45, 'Active', 44002, 30044),
 (62034, 'Regular', 'B2403', 45.45, 'Active', 44002, 30044),
 (62035, 'VIP', 'A300', 345.25, 'Active', 44003, 30040),
-(62036, 'Floor', 'F001', 25.34, 'Active', 44004, 30041),
-(62037, 'Floor', 'F002', 25.34, 'Active', NULL, 30041);
+(62036, 'Floor', 'FLOOR', 25.34, 'Active', 44004, 30041),
+(62037, 'Floor', 'FLOOR', 25.34, 'Active', NULL, 30041);
 
 INSERT INTO Performer VALUES
 (80023, 'Clarion', 'Shoegaze'),
@@ -232,6 +240,52 @@ END$$
 DELIMITER ;
 
 
+-- Trigger - clear the sold_out flag when a ticket's booking is removed (booking_id set back to NULL)
+DROP TRIGGER IF EXISTS ticket_reopen;
+DELIMITER $$
+
+CREATE TRIGGER ticket_reopen
+AFTER UPDATE ON Ticket
+FOR EACH ROW
+BEGIN
+    IF OLD.booking_id IS NOT NULL AND NEW.booking_id IS NULL THEN
+        UPDATE Concert
+            SET sold_out = FALSE WHERE concert_id = NEW.concert_id;
+    END IF;
+END$$
+DELIMITER ;
+
+
+-- Trigger - warn (and stop the insert) when an event would get more tickets than its venue holds
+DROP TRIGGER IF EXISTS ticket_capacity_check;
+DELIMITER $$
+
+CREATE TRIGGER ticket_capacity_check
+BEFORE INSERT ON Ticket
+FOR EACH ROW
+BEGIN
+    DECLARE v_capacity INT;
+    DECLARE v_count INT;
+    DECLARE v_msg VARCHAR(128);
+
+    SELECT v.capacity INTO v_capacity
+    FROM Concert c
+    JOIN Venue v ON v.venue_id = c.venue_id
+    WHERE c.concert_id = NEW.concert_id;
+
+    SELECT COUNT(*) INTO v_count
+    FROM Ticket
+    WHERE concert_id = NEW.concert_id;
+
+    IF v_capacity IS NOT NULL AND v_count >= v_capacity THEN
+        SET v_msg = CONCAT('Warning: venue capacity exceeded - this venue holds only ', v_capacity, ' tickets.');
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = v_msg;
+    END IF;
+END$$
+DELIMITER ;
+
+
 -- testing trigger
 
 SELECT * FROM Concert WHERE concert_id = 30041;
@@ -267,6 +321,22 @@ JOIN Booking b ON b.customer_id = c.customer_id
 JOIN Ticket t ON t.booking_id = b.booking_id
 GROUP BY rt.tier_id, rt.tier_name, rt.threshold
 ORDER BY rt.threshold;
+
+
+-- Event Tickets: every ticket (sold or not) with its booking # when sold.
+-- Used by the website's "View tickets" page for each event.
+CREATE VIEW event_tickets AS
+SELECT t.concert_id,
+       t.ticket_id,
+       t.seat_type,
+       t.seat_num,
+       t.price,
+       t.ticket_status,
+       CASE WHEN t.booking_id IS NULL THEN 'Available' ELSE 'Sold' END AS availability,
+       t.booking_id,
+       b.booking_number
+FROM Ticket t
+LEFT JOIN Booking b ON b.booking_id = t.booking_id;
 
 
 -- Query 1 - show all upcoming shows at Gabe's - aggregate and join
@@ -416,24 +486,30 @@ GRANT ALL PRIVILEGES ON ConcertTicketDB.* TO 'concert_manager'@'localhost';
 -- STAFF, read only: reference data
 GRANT SELECT ON ConcertTicketDB.Reward_Tier        TO 'concert_staff'@'localhost';
 GRANT SELECT ON ConcertTicketDB.Venue              TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.Concert            TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.Performer          TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.Concert_Performer  TO 'concert_staff'@'localhost';
+
+-- STAFF, manage events (Events page): add / edit / remove events and their lineups,
+-- and create a new artist on the fly. No UPDATE/DELETE on Performer.
+GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Concert           TO 'concert_staff'@'localhost';
+GRANT SELECT, INSERT, DELETE         ON ConcertTicketDB.Concert_Performer TO 'concert_staff'@'localhost';
+GRANT SELECT, INSERT                 ON ConcertTicketDB.Performer         TO 'concert_staff'@'localhost';
 
 -- STAFF, read + add + edit (no DELETE): day-to-day sales tables
 GRANT SELECT, INSERT, UPDATE ON ConcertTicketDB.Customer TO 'concert_staff'@'localhost';
 GRANT SELECT, INSERT, UPDATE ON ConcertTicketDB.Booking  TO 'concert_staff'@'localhost';
-GRANT SELECT, INSERT, UPDATE ON ConcertTicketDB.Ticket   TO 'concert_staff'@'localhost';
+-- Ticket also gets DELETE: the Events page removes UNSOLD tickets when an event's
+-- ticket count is lowered or the event is removed (the page never deletes sold ones).
+GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Ticket TO 'concert_staff'@'localhost';
 
 -- STAFF: may open the views and run saved queries / routines
 GRANT SELECT ON ConcertTicketDB.loyalty        TO 'concert_staff'@'localhost';
 GRANT SELECT ON ConcertTicketDB.tier_summary   TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.event_tickets  TO 'concert_staff'@'localhost';
 GRANT SELECT ON ConcertTicketDB.Saved_Query    TO 'concert_staff'@'localhost';
 GRANT EXECUTE ON PROCEDURE ConcertTicketDB.Get_Customer_Bookings TO 'concert_staff'@'localhost';
 GRANT EXECUTE ON FUNCTION  ConcertTicketDB.Get_Concert_Revenue   TO 'concert_staff'@'localhost';
 
--- STAFF gets NO access to: Employee (pay data), and no DELETE, CREATE, DROP,
--- ALTER or TRIGGER privileges anywhere.
+-- STAFF gets NO access to: Employee (pay data), no DELETE on Customer/Booking, and no
+-- CREATE, DROP, ALTER or TRIGGER privileges anywhere.
 
 FLUSH PRIVILEGES;
 
