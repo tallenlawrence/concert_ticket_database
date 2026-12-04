@@ -1,4 +1,3 @@
-
 CREATE SCHEMA IF NOT EXISTS ConcertTicketDB;
 USE ConcertTicketDB;
 
@@ -18,10 +17,14 @@ DROP TABLE IF EXISTS Concert;
 DROP TABLE IF EXISTS Venue;
 DROP TABLE IF EXISTS Reward_Tier;
 
+-- tier_id is AUTO_INCREMENT (the Rewards page adds tiers without typing an id).
+-- threshold is the minimum ticket count for the tier. It is NOT NULL and UNIQUE because the
+-- auto_upgrade trigger picks the tier with the highest threshold a customer has reached.
+-- Keep one tier at threshold 0 so every customer always has a tier.
 CREATE TABLE Reward_Tier (
-tier_id INT PRIMARY KEY,
+tier_id INT AUTO_INCREMENT PRIMARY KEY,
 tier_name VARCHAR(100) NOT NULL,
-threshold INT,
+threshold INT NOT NULL UNIQUE,
 perk VARCHAR(250));
 
 CREATE TABLE Venue (
@@ -46,8 +49,9 @@ FOREIGN KEY (venue_id) REFERENCES Venue(venue_id)
 
 
 
+-- customer_id is AUTO_INCREMENT: the Members page adds members without typing an id.
 CREATE TABLE Customer (
-customer_id INT PRIMARY KEY,
+customer_id INT AUTO_INCREMENT PRIMARY KEY,
 name VARCHAR(100) NOT NULL,
 age INT,
 sex VARCHAR(100),
@@ -493,8 +497,14 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Concert           TO 'co
 GRANT SELECT, INSERT, DELETE         ON ConcertTicketDB.Concert_Performer TO 'concert_staff'@'localhost';
 GRANT SELECT, INSERT                 ON ConcertTicketDB.Performer         TO 'concert_staff'@'localhost';
 
--- STAFF, read + add + edit (no DELETE): day-to-day sales tables
-GRANT SELECT, INSERT, UPDATE ON ConcertTicketDB.Customer TO 'concert_staff'@'localhost';
+-- STAFF, manage members (Members page): add / remove members, and edit everything EXCEPT the
+-- reward tier. UPDATE is granted per column on purpose: only managers may change tier_id.
+-- (The page only removes a member who has no bookings. The auto_upgrade trigger still changes
+-- tiers as members buy tickets, because triggers run with the table owner's rights.)
+GRANT SELECT, INSERT, DELETE ON ConcertTicketDB.Customer TO 'concert_staff'@'localhost';
+GRANT UPDATE (name, age, sex, contact_number) ON ConcertTicketDB.Customer TO 'concert_staff'@'localhost';
+
+-- STAFF, read + add + edit (no DELETE): bookings
 GRANT SELECT, INSERT, UPDATE ON ConcertTicketDB.Booking  TO 'concert_staff'@'localhost';
 -- Ticket also gets DELETE: the Events page removes UNSOLD tickets when an event's
 -- ticket count is lowered or the event is removed (the page never deletes sold ones).
@@ -508,7 +518,7 @@ GRANT SELECT ON ConcertTicketDB.Saved_Query    TO 'concert_staff'@'localhost';
 GRANT EXECUTE ON PROCEDURE ConcertTicketDB.Get_Customer_Bookings TO 'concert_staff'@'localhost';
 GRANT EXECUTE ON FUNCTION  ConcertTicketDB.Get_Concert_Revenue   TO 'concert_staff'@'localhost';
 
--- STAFF gets NO access to: Employee (pay data), no DELETE on Customer/Booking, and no
+-- STAFF gets NO access to: Employee (pay data), no DELETE on Booking, and no
 -- CREATE, DROP, ALTER or TRIGGER privileges anywhere.
 
 FLUSH PRIVILEGES;
