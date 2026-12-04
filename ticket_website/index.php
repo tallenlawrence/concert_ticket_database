@@ -30,7 +30,7 @@ $STAFF_TABLES = [
 ];
 // Pages everyone can open. Managers also get the raw database tools (Admin tools in the sidebar).
 $STAFF_PAGES = ['events', 'members'];
-$ADMIN_PAGES = ['home', 'tables', 'queries', 'views', 'triggers'];
+$ADMIN_PAGES = ['home', 'rewards', 'tables', 'queries', 'views', 'triggers'];
 
 function isManager() { return ($_SESSION['role'] ?? 'staff') === 'manager'; }
 function roleName()  { return isManager() ? 'manager' : 'staff'; }
@@ -265,6 +265,12 @@ if (!in_array($page, $allowedPages, true)) {
 // Work with or without PHP's mbstring extension
 function lc($s) { return function_exists('mb_strtolower') ? mb_strtolower($s) : strtolower($s); }
 function cut100($s) { return preg_match('/^.{0,100}/us', $s, $m) ? $m[0] : substr($s, 0, 100); }
+function memFilterQs($q, $tier) {
+    $s = '';
+    if ($q !== '')  $s .= '&q=' . urlencode($q);
+    if ($tier > 0)  $s .= '&tier=' . (int)$tier;
+    return $s;
+}
 function evFilterQs($state, $artist) {
     $q = '';
     if ($state !== '') $q .= '&state=' . urlencode($state);
@@ -334,7 +340,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     // Server-side permission gate (hiding buttons is not enough)
     $managerOnly = ['query_run', 'query_save', 'query_delete', 'view_save', 'view_drop',
-                    'trigger_save', 'trigger_drop', 'table_create', 'table_drop', 'rec_delete'];
+                    'trigger_save', 'trigger_drop', 'table_create', 'table_drop', 'rec_delete',
+                    'tier_save', 'tier_delete'];
     $deny = false;
     if (in_array($do, $managerOnly, true) && !isManager()) $deny = true;
     if (in_array($do, ['rec_create', 'rec_update'], true) && !canWrite($_POST['table'] ?? '')) $deny = true;
@@ -559,7 +566,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $sumWanted = $otherTickets;
                         foreach ($want as $w) $sumWanted += $w['q'];
                         if ($sumWanted > (int)$venueRow['capacity']) {
-                            $errTk = "Unable to create event. Ticket value of $sumWanted exceeds venue capacity of " . (int)$venueRow['capacity'] . ".";
+                            $errTk = "That is $sumWanted tickets, but this venue holds only " . (int)$venueRow['capacity'] . ".";
                         }
                     }
                     if ($errTk !== '') { flash('err', $errTk); break; }
@@ -659,6 +666,148 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $conn->rollback();
                         flash('err', 'Could not remove the event: ' . $e->getMessage());
                     }
+                    break;
+
+                /* ---- reward tiers (manager only) ---- */
+                case 'tier_save':
+                    $back = 'index.php?page=rewards';
+                    $id = (int)($_POST['tier_id'] ?? 0);
+                    $name = trim($_POST['tier_name'] ?? '');
+                    $thRaw = trim($_POST['threshold'] ?? '');
+                    $perk = trim($_POST['perk'] ?? '');
+                    if ($name === '') { flash('err', 'Please enter a tier name.'); break; }
+                    if (strlen($name) > 100) { flash('err', 'That tier name is too long (100 characters max).'); break; }
+                    if ($thRaw === '' || !ctype_digit($thRaw) || strlen($thRaw) > 7) { flash('err', 'Minimum tickets must be a whole number (0 or more).'); break; }
+                    if (strlen($perk) > 250) { flash('err', 'The benefits text is too long (250 characters max).'); break; }
+                    $th = (int)$thRaw;
+                    $perkV = ($perk === '') ? null : $perk;
+
+                    // no two tiers may share a name or a ticket minimum (the auto-upgrade trigger relies on this)
+                    $st = $conn->prepare("SELECT tier_id FROM Reward_Tier WHERE LOWER(tier_name) = LOWER(?) AND tier_id <> ?");
+                    $st->bind_param("si", $name, $id); $st->execute();
+                    if ($st->get_result()->fetch_assoc()) { flash('err', 'A tier named "' . $name . '" already exists.'); break; }
+                    $st = $conn->prepare("SELECT tier_name FROM Reward_Tier WHERE threshold = ? AND tier_id <> ?");
+                    $st->bind_param("ii", $th, $id); $st->execute();
+                    $clash = $st->get_result()->fetch_assoc();
+                    if ($clash) { flash('err', '"' . $clash['tier_name'] . '" already starts at ' . $th . ' tickets. Each tier needs its own minimum.'); break; }
+
+                    if ($id) {
+                        $st = $conn->prepare("SELECT threshold FROM Reward_Tier WHERE tier_id = ?");
+                        $st->bind_param("i", $id); $st->execute();
+                        $old = $st->get_result()->fetch_assoc();
+                        if (!$old) { flash('err', 'That tier no longer exists.'); break; }
+                        if ((int)$old['threshold'] === 0 && $th !== 0) {
+                            flash('err', 'The base tier must stay at 0 tickets, so every new member has a tier.');
+                            break;
+                        }
+                        $st = $conn->prepare("UPDATE Reward_Tier SET tier_name = ?, threshold = ?, perk = ? WHERE tier_id = ?");
+                        $st->bind_param("sisi", $name, $th, $perkV, $id);
+                        $st->execute();
+                    } elseif (colIsAuto($conn, 'Reward_Tier', 'tier_id')) {
+                        $st = $conn->prepare("INSERT INTO Reward_Tier (tier_name, threshold, perk) VALUES (?, ?, ?)");
+                        $st->bind_param("sis", $name, $th, $perkV);
+                        $st->execute();
+                        $id = (int)$conn->insert_id;
+                    } else {
+                        $id = nextId($conn, 'Reward_Tier', 'tier_id', 100);
+                        $st = $conn->prepare("INSERT INTO Reward_Tier (tier_id, tier_name, threshold, perk) VALUES (?, ?, ?, ?)");
+                        $st->bind_param("isis", $id, $name, $th, $perkV);
+                        $st->execute();
+                    }
+                    flash('ok', 'Tier "' . $name . '" saved.');
+                    break;
+
+                case 'tier_delete':
+                    $back = 'index.php?page=rewards';
+                    $id = (int)($_POST['tier_id'] ?? 0);
+                    $st = $conn->prepare("SELECT tier_name, threshold FROM Reward_Tier WHERE tier_id = ?");
+                    $st->bind_param("i", $id); $st->execute();
+                    $old = $st->get_result()->fetch_assoc();
+                    if (!$old) { flash('err', 'That tier no longer exists.'); break; }
+                    if ((int)$old['threshold'] === 0) { flash('err', 'The base tier (0 tickets) can\'t be removed: new members need it.'); break; }
+                    $st = $conn->prepare("SELECT COUNT(*) AS c FROM Customer WHERE tier_id = ?");
+                    $st->bind_param("i", $id); $st->execute();
+                    $nm = (int)$st->get_result()->fetch_assoc()['c'];
+                    if ($nm > 0) {
+                        flash('err', '"' . $old['tier_name'] . '" can\'t be removed: ' . $nm . ' member(s) are on it. Move them to another tier first.');
+                        break;
+                    }
+                    $st = $conn->prepare("DELETE FROM Reward_Tier WHERE tier_id = ?");
+                    $st->bind_param("i", $id); $st->execute();
+                    flash('ok', 'Tier "' . $old['tier_name'] . '" removed.');
+                    break;
+
+                /* ---- members (staff + manager) ---- */
+                case 'mem_save':
+                    $mq = trim($_POST['f_q'] ?? ''); $mt = (int)($_POST['f_tier'] ?? 0);
+                    $back = 'index.php?page=members' . memFilterQs($mq, $mt);
+                    $id = (int)($_POST['customer_id'] ?? 0);
+                    $name = trim($_POST['name'] ?? '');
+                    $ageRaw = trim($_POST['age'] ?? '');
+                    $sex = trim($_POST['sex'] ?? '');
+                    $phone = trim($_POST['contact_number'] ?? '');
+                    $tier = (int)($_POST['tier_id'] ?? 0);
+
+                    if ($name === '') { flash('err', 'Please enter the member\'s name.'); break; }
+                    if (strlen($name) > 100) { flash('err', 'That name is too long (100 characters max).'); break; }
+                    if ($ageRaw !== '' && (!ctype_digit($ageRaw) || (int)$ageRaw > 120)) { flash('err', 'Age must be a whole number from 0 to 120.'); break; }
+                    if ($phone !== '' && !preg_match('/^[0-9+().\s-]{7,20}$/', $phone)) { flash('err', 'Phone number should be 7-20 characters: digits, spaces, + ( ) - only.'); break; }
+                    $age    = ($ageRaw === '') ? null : (int)$ageRaw;
+                    $sexV   = ($sex === '') ? null : cut100($sex);
+                    $phoneV = ($phone === '') ? null : $phone;
+
+                    // Only managers choose a reward tier. Staff can't change it on an existing member,
+                    // and new members made by staff start at the base (lowest) tier.
+                    if (isManager()) {
+                        $st = $conn->prepare("SELECT tier_id FROM Reward_Tier WHERE tier_id = ?");
+                        $st->bind_param("i", $tier); $st->execute();
+                        if (!$st->get_result()->fetch_assoc()) { flash('err', 'Please choose a reward tier.'); break; }
+                    } elseif (!$id) {
+                        $r = $conn->query("SELECT tier_id FROM Reward_Tier ORDER BY threshold LIMIT 1")->fetch_assoc();
+                        if (!$r) { flash('err', 'No reward tiers exist yet. Ask a manager to add one.'); break; }
+                        $tier = (int)$r['tier_id'];
+                    }
+
+                    if ($id) {
+                        $st = $conn->prepare("SELECT customer_id FROM Customer WHERE customer_id = ?");
+                        $st->bind_param("i", $id); $st->execute();
+                        if (!$st->get_result()->fetch_assoc()) { flash('err', 'That member no longer exists.'); break; }
+                        if (isManager()) {
+                            $st = $conn->prepare("UPDATE Customer SET name = ?, age = ?, sex = ?, contact_number = ?, tier_id = ? WHERE customer_id = ?");
+                            $st->bind_param("sissii", $name, $age, $sexV, $phoneV, $tier, $id);
+                        } else {
+                            $st = $conn->prepare("UPDATE Customer SET name = ?, age = ?, sex = ?, contact_number = ? WHERE customer_id = ?");
+                            $st->bind_param("sissi", $name, $age, $sexV, $phoneV, $id);
+                        }
+                        $st->execute();
+                    } elseif (colIsAuto($conn, 'Customer', 'customer_id')) {
+                        $st = $conn->prepare("INSERT INTO Customer (name, age, sex, contact_number, tier_id) VALUES (?, ?, ?, ?, ?)");
+                        $st->bind_param("sissi", $name, $age, $sexV, $phoneV, $tier);
+                        $st->execute();
+                        $id = (int)$conn->insert_id;
+                    } else {
+                        $id = nextId($conn, 'Customer', 'customer_id', 50000);
+                        $st = $conn->prepare("INSERT INTO Customer (customer_id, name, age, sex, contact_number, tier_id) VALUES (?, ?, ?, ?, ?, ?)");
+                        $st->bind_param("isissi", $id, $name, $age, $sexV, $phoneV, $tier);
+                        $st->execute();
+                    }
+                    flash('ok', "Member #$id saved.");
+                    break;
+
+                case 'mem_delete':
+                    $mq = trim($_POST['f_q'] ?? ''); $mt = (int)($_POST['f_tier'] ?? 0);
+                    $back = 'index.php?page=members' . memFilterQs($mq, $mt);
+                    $id = (int)($_POST['customer_id'] ?? 0);
+                    $st = $conn->prepare("SELECT COUNT(*) AS c FROM Booking WHERE customer_id = ?");
+                    $st->bind_param("i", $id); $st->execute();
+                    $nb = (int)$st->get_result()->fetch_assoc()['c'];
+                    if ($nb > 0) {
+                        flash('err', "Member #$id can't be removed: they have $nb booking(s) on file.");
+                        break;
+                    }
+                    $st = $conn->prepare("DELETE FROM Customer WHERE customer_id = ?");
+                    $st->bind_param("i", $id); $st->execute();
+                    flash('ok', "Member #$id removed.");
                     break;
 
                 default:
@@ -801,7 +950,7 @@ $flashes = $_SESSION['flash'] ?? [];
 unset($_SESSION['flash']);
 $runId = (int)($_GET['run'] ?? 0);
 $navMain  = ['events' => 'Events', 'members' => 'Members'];
-$navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'queries' => 'Queries', 'views' => 'Views', 'triggers' => 'Triggers'];
+$navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables', 'queries' => 'Queries', 'views' => 'Views', 'triggers' => 'Triggers'];
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -1285,9 +1434,315 @@ $navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'queries' => 'Queries',
     </script>
 <?php endif; /* end events list vs. ticket view */ ?>
 
-<?php /* ===================== MEMBERS ===================== */ elseif ($page === 'members'): ?>
-    <div class="win"><h2>Members</h2><div class="body">
-        <p class="desc">Member management is coming next. This page will hold the customer list, reward tiers and booking history.</p>
+<?php /* ===================== MEMBERS ===================== */ elseif ($page === 'members'):
+    $mQ    = trim($_GET['q'] ?? '');
+    $mTier = (int)($_GET['tier'] ?? 0);
+    $mfq   = memFilterQs($mQ, $mTier);
+
+    $tierList = $conn->query("SELECT tier_id, tier_name, threshold FROM Reward_Tier ORDER BY threshold")->fetch_all(MYSQLI_ASSOC);
+    $baseTierId = $tierList ? (int)$tierList[0]['tier_id'] : 0;
+
+    // ---- one member's bookings page ----
+    $mbMember = null;
+    $mbId = (int)($_GET['bookings'] ?? 0);
+    if ($mbId > 0) {
+        $st = $conn->prepare("SELECT c.customer_id, c.name, c.age, c.sex, c.contact_number, rt.tier_name
+                              FROM Customer c JOIN Reward_Tier rt ON rt.tier_id = c.tier_id WHERE c.customer_id = ?");
+        $st->bind_param("i", $mbId); $st->execute();
+        $mbMember = $st->get_result()->fetch_assoc() ?: null;
+    }
+    if ($mbMember) {
+        $st = $conn->prepare("SELECT b.booking_id, b.booking_number, b.purchase_date, b.payment_method,
+                                     COUNT(t.ticket_id) AS tickets, COALESCE(SUM(t.price), 0) AS total
+                              FROM Booking b LEFT JOIN Ticket t ON t.booking_id = b.booking_id
+                              WHERE b.customer_id = ?
+                              GROUP BY b.booking_id, b.booking_number, b.purchase_date, b.payment_method
+                              ORDER BY b.purchase_date DESC");
+        $st->bind_param("i", $mbId); $st->execute();
+        $mbBookings = $st->get_result()->fetch_all(MYSQLI_ASSOC);
+
+        $st = $conn->prepare("SELECT t.ticket_id, t.seat_type, t.seat_num, t.price, t.ticket_status, b.booking_number,
+                                     c.concert_id, c.concert_date, c.start_time, v.venue_name, v.city, v.state
+                              FROM Booking b
+                              JOIN Ticket t ON t.booking_id = b.booking_id
+                              JOIN Concert c ON c.concert_id = t.concert_id
+                              JOIN Venue v ON v.venue_id = c.venue_id
+                              WHERE b.customer_id = ?
+                              ORDER BY c.concert_date, c.start_time, t.ticket_id");
+        $st->bind_param("i", $mbId); $st->execute();
+        $mbTickets = $st->get_result()->fetch_all(MYSQLI_ASSOC);
+        $mbSpent = 0.0; foreach ($mbBookings as $b) $mbSpent += (float)$b['total'];
+    }
+
+    // ---- members list (with optional search / tier filter) ----
+    $mWhere = []; $mParams = []; $mTypes = '';
+    if ($mQ !== '') {
+        $like = '%' . addcslashes($mQ, '%_\\') . '%';
+        $mWhere[] = '(c.name LIKE ? OR c.contact_number LIKE ? OR CAST(c.customer_id AS CHAR) LIKE ?)';
+        array_push($mParams, $like, $like, $like); $mTypes .= 'sss';
+    }
+    if ($mTier > 0) { $mWhere[] = 'c.tier_id = ?'; $mParams[] = $mTier; $mTypes .= 'i'; }
+    $mSql = "SELECT c.customer_id, c.name, c.age, c.sex, c.contact_number, c.tier_id, rt.tier_name,
+                    (SELECT COUNT(*) FROM Booking b WHERE b.customer_id = c.customer_id) AS bookings,
+                    (SELECT COUNT(*) FROM Booking b2 JOIN Ticket t ON t.booking_id = b2.booking_id
+                      WHERE b2.customer_id = c.customer_id) AS tickets
+             FROM Customer c
+             JOIN Reward_Tier rt ON rt.tier_id = c.tier_id
+             " . ($mWhere ? 'WHERE ' . implode(' AND ', $mWhere) : '') . "
+             ORDER BY c.name, c.customer_id";
+    if ($mParams) {
+        $st = $conn->prepare($mSql);
+        $st->bind_param($mTypes, ...$mParams); $st->execute();
+        $members = $st->get_result()->fetch_all(MYSQLI_ASSOC);
+    } else {
+        $members = $conn->query($mSql)->fetch_all(MYSQLI_ASSOC);
+    }
+    $totalMembers = (int)$conn->query("SELECT COUNT(*) AS c FROM Customer")->fetch_assoc()['c'];
+
+    // ---- add / edit form values ----
+    $mem = ['customer_id' => 0, 'name' => '', 'age' => '', 'sex' => '', 'contact_number' => '', 'tier_id' => $baseTierId];
+    $mEditing = false;
+    $mEditId = (int)($_GET['edit'] ?? 0);
+    if ($mEditId > 0) {
+        $st = $conn->prepare("SELECT customer_id, name, age, sex, contact_number, tier_id FROM Customer WHERE customer_id = ?");
+        $st->bind_param("i", $mEditId); $st->execute();
+        $row = $st->get_result()->fetch_assoc();
+        if ($row) { $mEditing = true; $mem = $row; }
+    }
+    $sexOptions = ['Male', 'Female', 'Non-binary', 'Prefer not to say'];
+    if ($mem['sex'] !== null && $mem['sex'] !== '' && !in_array($mem['sex'], $sexOptions, true)) $sexOptions[] = $mem['sex'];
+?>
+<?php if ($mbMember): ?>
+    <div class="win"><h2>Member #<?= (int)$mbMember['customer_id'] ?> :: <?= h($mbMember['name']) ?></h2><div class="body">
+        <p class="desc">
+            Tier: <b><?= h($mbMember['tier_name']) ?></b>
+            &middot; Phone: <?= $mbMember['contact_number'] === null ? '-' : h($mbMember['contact_number']) ?>
+            &middot; Age: <?= $mbMember['age'] === null ? '-' : (int)$mbMember['age'] ?>
+            &middot; <?= count($mbBookings) ?> booking(s), <?= count($mbTickets) ?> ticket(s), $<?= h(number_format($mbSpent, 2)) ?> total
+        </p>
+        <a class="btn" href="index.php?page=members<?= h($mfq) ?>">&lt; Back to members</a>
+        <a class="btn" href="index.php?page=members&edit=<?= (int)$mbMember['customer_id'] ?><?= h($mfq) ?>#form">Edit member</a>
+    </div></div>
+
+    <div class="win"><h2>Bookings</h2><div class="body">
+        <div class="sunken"><table class="grid">
+            <tr><th>Booking #</th><th>Booking ID</th><th>Purchased</th><th>Payment</th><th>Tickets</th><th>Total</th></tr>
+            <?php foreach ($mbBookings as $b): ?>
+                <tr>
+                    <td><?= h($b['booking_number']) ?></td>
+                    <td><?= (int)$b['booking_id'] ?></td>
+                    <td><?= $b['purchase_date'] === null ? '-' : h(date('M j, Y g:i A', strtotime($b['purchase_date']))) ?></td>
+                    <td><?= cell($b['payment_method']) ?></td>
+                    <td><?= (int)$b['tickets'] ?></td>
+                    <td>$<?= h(number_format((float)$b['total'], 2)) ?></td>
+                </tr>
+            <?php endforeach; ?>
+            <?php if (!$mbBookings): ?><tr><td colspan="6">This member has no bookings yet.</td></tr><?php endif; ?>
+        </table></div>
+    </div></div>
+
+    <div class="win"><h2>Tickets</h2><div class="body">
+        <div class="sunken"><table class="grid">
+            <tr><th>Event #</th><th>Date</th><th>Time</th><th>Venue</th><th>Location</th><th>Type</th><th>Seat</th><th>Price</th><th>Status</th><th>Booking #</th></tr>
+            <?php foreach ($mbTickets as $t): ?>
+                <tr>
+                    <td><?= (int)$t['concert_id'] ?></td>
+                    <td><?= h(date('D, M j, Y', strtotime($t['concert_date']))) ?></td>
+                    <td><?= h(date('g:i A', strtotime($t['start_time']))) ?></td>
+                    <td><?= h($t['venue_name']) ?></td>
+                    <td><?= h($t['city'] . ', ' . trim($t['state'])) ?></td>
+                    <td><?= h($t['seat_type']) ?></td>
+                    <td><?= cell($t['seat_num']) ?></td>
+                    <td>$<?= h(number_format((float)$t['price'], 2)) ?></td>
+                    <td><?= h($t['ticket_status']) ?></td>
+                    <td><?= h($t['booking_number']) ?></td>
+                </tr>
+            <?php endforeach; ?>
+            <?php if (!$mbTickets): ?><tr><td colspan="10">No tickets.</td></tr><?php endif; ?>
+        </table></div>
+    </div></div>
+
+<?php else: ?>
+    <div class="win"><h2>Find Members</h2><div class="body">
+        <form method="get" action="index.php" class="row">
+            <input type="hidden" name="page" value="members">
+            <label>Search:
+                <input type="text" name="q" value="<?= h($mQ) ?>" placeholder="name, phone or member #" style="width:220px;">
+            </label>
+            <label>Tier:
+                <select name="tier" onchange="this.form.submit()">
+                    <option value="0">All tiers</option>
+                    <?php foreach ($tierList as $tr): ?>
+                        <option value="<?= (int)$tr['tier_id'] ?>" <?= (int)$tr['tier_id'] === $mTier ? 'selected' : '' ?>><?= h($tr['tier_name']) ?></option>
+                    <?php endforeach; ?>
+                </select>
+            </label>
+            <button class="btn">Search</button>
+            <a class="btn" href="index.php?page=members">Clear</a>
+        </form>
+    </div></div>
+
+    <div class="win"><h2>Members :: showing <?= count($members) ?> of <?= $totalMembers ?></h2><div class="body">
+        <div class="sunken"><table class="grid">
+            <tr><th>#</th><th>Name</th><th>Age</th><th>Sex</th><th>Phone</th><th>Tier</th><th>Tickets bought</th><th>Next tier</th><th>Bookings</th><th>Actions</th></tr>
+            <?php foreach ($members as $m):
+                $tk = (int)$m['tickets'];
+                $nextTxt = 'Top tier';
+                foreach ($tierList as $tr) {
+                    if ((int)$tr['threshold'] > $tk) { $nextTxt = ((int)$tr['threshold'] - $tk) . ' more for ' . $tr['tier_name']; break; }
+                }
+            ?>
+                <tr>
+                    <td><?= (int)$m['customer_id'] ?></td>
+                    <td><?= h($m['name']) ?></td>
+                    <td><?= $m['age'] === null ? '<i class="null">-</i>' : (int)$m['age'] ?></td>
+                    <td><?= cell($m['sex']) ?></td>
+                    <td><?= cell($m['contact_number']) ?></td>
+                    <td><span class="badge past"><?= h($m['tier_name']) ?></span></td>
+                    <td><?= $tk ?></td>
+                    <td><?= h($nextTxt) ?></td>
+                    <td><?= (int)$m['bookings'] ?></td>
+                    <td class="act">
+                        <a class="btn" href="index.php?page=members&bookings=<?= (int)$m['customer_id'] ?><?= h($mfq) ?>">View bookings</a>
+                        <a class="btn" href="index.php?page=members&edit=<?= (int)$m['customer_id'] ?><?= h($mfq) ?>#form">Edit</a>
+                        <form method="post" action="index.php" onsubmit="return confirm('Remove member #<?= (int)$m['customer_id'] ?> (<?= h(addslashes($m['name'])) ?>)?');">
+                            <input type="hidden" name="do" value="mem_delete">
+                            <input type="hidden" name="customer_id" value="<?= (int)$m['customer_id'] ?>">
+                            <input type="hidden" name="f_q" value="<?= h($mQ) ?>">
+                            <input type="hidden" name="f_tier" value="<?= $mTier ?>">
+                            <button class="btn danger">Remove</button>
+                        </form>
+                    </td>
+                </tr>
+            <?php endforeach; ?>
+            <?php if (!$members): ?><tr><td colspan="10">No members match.</td></tr><?php endif; ?>
+        </table></div>
+    </div></div>
+
+    <div class="win" id="form"><h2><?= $mEditing ? 'Edit Member #' . (int)$mem['customer_id'] : 'Add Member' ?></h2><div class="body">
+        <details <?= $mEditing ? 'open' : '' ?>>
+            <summary class="bigbtn"><?= $mEditing ? 'Editing member #' . (int)$mem['customer_id'] : '+ Add new member' ?></summary>
+            <form method="post" action="index.php">
+                <input type="hidden" name="do" value="mem_save">
+                <input type="hidden" name="customer_id" value="<?= (int)$mem['customer_id'] ?>">
+                <input type="hidden" name="f_q" value="<?= h($mQ) ?>">
+                <input type="hidden" name="f_tier" value="<?= $mTier ?>">
+
+                <div class="formgrid">
+                    <div class="field"><span>Name</span>
+                        <input type="text" name="name" value="<?= h($mem['name']) ?>" maxlength="100" required>
+                    </div>
+                    <div class="field"><span>Age</span>
+                        <input type="number" name="age" value="<?= h($mem['age'] ?? '') ?>" min="0" max="120" step="1">
+                    </div>
+                    <div class="field"><span>Sex</span>
+                        <select name="sex" style="width:100%;">
+                            <option value="">-</option>
+                            <?php foreach ($sexOptions as $so): ?>
+                                <option <?= $so === $mem['sex'] ? 'selected' : '' ?>><?= h($so) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="field"><span>Phone</span>
+                        <input type="text" name="contact_number" value="<?= h($mem['contact_number'] ?? '') ?>" inputmode="tel" maxlength="20" placeholder="e.g. 815 404 3782">
+                    </div>
+                    <div class="field"><span>Reward tier</span>
+                        <?php if (isManager()): ?>
+                            <select name="tier_id" style="width:100%;" required>
+                                <?php foreach ($tierList as $tr): ?>
+                                    <option value="<?= (int)$tr['tier_id'] ?>" <?= (int)$tr['tier_id'] === (int)$mem['tier_id'] ? 'selected' : '' ?>>
+                                        <?= h($tr['tier_name']) ?> (<?= (int)$tr['threshold'] ?>+ tickets)
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                        <?php else:
+                            $shownTier = $tierList ? $tierList[0]['tier_name'] : '-';
+                            if ($mEditing) foreach ($tierList as $tr) if ((int)$tr['tier_id'] === (int)$mem['tier_id']) $shownTier = $tr['tier_name'];
+                        ?>
+                            <input type="text" value="<?= h($shownTier) ?>" disabled>
+                            <span class="hint" style="margin-left:0;"><?= $mEditing ? 'Only a manager can change a member\'s tier.' : 'New members start at the base tier.' ?></span>
+                        <?php endif; ?>
+                    </div>
+                </div>
+
+                <button class="btn" type="submit"><?= $mEditing ? 'Save changes' : 'Add member' ?></button>
+                <?php if ($mEditing): ?><a class="btn" href="index.php?page=members<?= h($mfq) ?>">Cancel</a><?php endif; ?>
+                <span class="hint">Member # is assigned automatically. Tiers also upgrade on their own as a member buys tickets.</span>
+            </form>
+        </details>
+    </div></div>
+<?php endif; /* end members list vs. bookings page */ ?>
+
+<?php /* ===================== REWARDS (admin) ===================== */ elseif ($page === 'rewards'):
+    $tiers = $conn->query("SELECT rt.tier_id, rt.tier_name, rt.threshold, rt.perk, COUNT(c.customer_id) AS members
+                           FROM Reward_Tier rt LEFT JOIN Customer c ON c.tier_id = rt.tier_id
+                           GROUP BY rt.tier_id, rt.tier_name, rt.threshold, rt.perk
+                           ORDER BY rt.threshold")->fetch_all(MYSQLI_ASSOC);
+    $tEditing = false;
+    $tf = ['tier_id' => 0, 'tier_name' => '', 'threshold' => '', 'perk' => ''];
+    $tEditId = (int)($_GET['edit'] ?? 0);
+    if ($tEditId > 0) foreach ($tiers as $r) if ((int)$r['tier_id'] === $tEditId) { $tEditing = true; $tf = $r; }
+    $tBase = $tEditing && (string)$tf['threshold'] === '0';
+?>
+    <div class="win"><h2>Reward Tiers :: <?= count($tiers) ?></h2><div class="body">
+        <p class="desc">Members move up to the highest tier whose minimum they've reached as they buy tickets.</p>
+        <div class="sunken"><table class="grid">
+            <tr><th>#</th><th>Name</th><th>Minimum tickets</th><th>Benefits</th><th>Members</th><th>Actions</th></tr>
+            <?php foreach ($tiers as $r): $isBase = (int)$r['threshold'] === 0; ?>
+                <tr>
+                    <td><?= (int)$r['tier_id'] ?></td>
+                    <td><?= h($r['tier_name']) ?><?= $isBase ? ' <span class="badge past">base</span>' : '' ?></td>
+                    <td><?= (int)$r['threshold'] ?></td>
+                    <td class="wrap"><?= cell($r['perk']) ?></td>
+                    <td><?= (int)$r['members'] ?></td>
+                    <td class="act">
+                        <a class="btn" href="index.php?page=rewards&edit=<?= (int)$r['tier_id'] ?>#form">Edit</a>
+                        <?php if (!$isBase): ?>
+                        <form method="post" action="index.php" onsubmit="return confirm('Remove the tier &quot;<?= h(addslashes($r['tier_name'])) ?>&quot;?');">
+                            <input type="hidden" name="do" value="tier_delete">
+                            <input type="hidden" name="tier_id" value="<?= (int)$r['tier_id'] ?>">
+                            <button class="btn danger">Remove</button>
+                        </form>
+                        <?php endif; ?>
+                    </td>
+                </tr>
+            <?php endforeach; ?>
+            <?php if (!$tiers): ?><tr><td colspan="6">No tiers yet.</td></tr><?php endif; ?>
+        </table></div>
+    </div></div>
+
+    <div class="win" id="form"><h2><?= $tEditing ? 'Edit Tier #' . (int)$tf['tier_id'] : 'Add Tier' ?></h2><div class="body">
+        <details <?= $tEditing ? 'open' : '' ?>>
+            <summary class="bigbtn"><?= $tEditing ? 'Editing tier #' . (int)$tf['tier_id'] : '+ Add new tier' ?></summary>
+            <form method="post" action="index.php">
+                <input type="hidden" name="do" value="tier_save">
+                <input type="hidden" name="tier_id" value="<?= (int)$tf['tier_id'] ?>">
+                <div class="formgrid">
+                    <div class="field"><span>Tier name</span>
+                        <input type="text" name="tier_name" value="<?= h($tf['tier_name']) ?>" maxlength="100" required>
+                    </div>
+                    <div class="field"><span>Minimum tickets</span>
+                        <input type="number" name="threshold" value="<?= h($tf['threshold']) ?>" min="0" step="1" required <?= $tBase ? 'readonly' : '' ?>>
+                        <?php if ($tBase): ?><span class="hint" style="margin-left:0;">The base tier stays at 0.</span><?php endif; ?>
+                    </div>
+                </div>
+                <div class="field"><span>Benefits</span>
+                    <input type="text" name="perk" value="<?= h($tf['perk'] ?? '') ?>" maxlength="250" placeholder="e.g. 10% off every ticket purchase">
+                </div>
+                <button class="btn" type="submit"><?= $tEditing ? 'Save changes' : 'Add tier' ?></button>
+                <?php if ($tEditing): ?><a class="btn" href="index.php?page=rewards">Cancel</a><?php endif; ?>
+                <span class="hint">Tier # is assigned automatically.</span>
+            </form>
+        </details>
+    </div></div>
+
+    <div class="win"><h2>Good to know</h2><div class="body">
+        <p class="desc">
+            Every tier needs its own minimum, and one tier must stay at 0 tickets (new members start there).
+            A tier can't be removed while members are on it.
+            Changing a minimum doesn't move existing members right away: they change tier the next time they buy tickets,
+            or a manager can set it by hand on the Members page.
+        </p>
     </div></div>
 
 <?php /* ===================== OVERVIEW (admin) ===================== */ elseif ($page === 'home'):
