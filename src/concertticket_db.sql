@@ -7,6 +7,7 @@ DROP VIEW IF EXISTS loyalty;
 DROP PROCEDURE IF EXISTS Get_Customer_Bookings;
 DROP FUNCTION IF EXISTS Get_Concert_Revenue;
 
+DROP TABLE IF EXISTS Staff_Page;
 DROP TABLE IF EXISTS Employee;
 DROP TABLE IF EXISTS Concert_Performer;
 DROP TABLE IF EXISTS Performer;
@@ -28,7 +29,7 @@ threshold INT NOT NULL UNIQUE,
 perk VARCHAR(250));
 
 CREATE TABLE Venue (
-venue_id INT PRIMARY KEY,
+venue_id INT AUTO_INCREMENT PRIMARY KEY,
 venue_name VARCHAR(100),
 state VARCHAR(100),
 city VARCHAR(100),
@@ -88,7 +89,7 @@ FOREIGN KEY (concert_id) REFERENCES Concert(concert_id));
 
 
 CREATE TABLE Performer (
-performer_id INT PRIMARY KEY,
+performer_id INT AUTO_INCREMENT PRIMARY KEY,
 performer_name VARCHAR(100) NOT NULL,
 genre VARCHAR(100)
 );
@@ -102,7 +103,7 @@ CREATE TABLE Concert_Performer (
     FOREIGN KEY (performer_id) REFERENCES Performer(performer_id));
 
 CREATE TABLE Employee (
-employee_id INT PRIMARY KEY,
+employee_id INT AUTO_INCREMENT PRIMARY KEY,
 name VARCHAR(100) NOT NULL,
 role VARCHAR(100) NOT NULL,
 pay_per_concert DECIMAL(10, 2) NOT NULL,
@@ -464,17 +465,26 @@ DELIMITER ;
 -- The website picks the role from the sidebar (manager needs a password in
 -- index.php). Staff then connects to MySQL as concert_staff, so the database
 -- itself enforces the limits. Manager uses the normal db.php (root) login.
--- Keep this in sync with $STAFF_TABLES / $STAFF_DB at the top of index.php.
+--
+-- The grants below are the RECOMMENDED DEFAULTS (the same ones the website's
+-- Admin tools > Permissions page uses for "Reset to defaults"). After importing,
+-- a manager can change what staff may read/write on that page; it runs
+-- GRANT / REVOKE on concert_staff for you.
 -- =====================================================================
 
--- Saved_Query is created by the website; create it here too so staff can be
--- granted access to it. (Not dropped above, so saved queries survive re-imports.)
-CREATE TABLE IF NOT EXISTS Saved_Query (
-    query_id INT AUTO_INCREMENT PRIMARY KEY,
-    label VARCHAR(150) NOT NULL,
-    description VARCHAR(500),
-    sql_text TEXT NOT NULL
+-- The old Queries feature is gone; remove its leftover table if present
+DROP TABLE IF EXISTS Saved_Query;
+
+-- Which pages staff see in the menu (set on the website's Permissions page):
+-- none = hidden, read = view only, write = view + add / edit / remove.
+-- By default staff get Events and Members only.
+CREATE TABLE Staff_Page (
+    page_name VARCHAR(30) PRIMARY KEY,
+    access_level VARCHAR(5) NOT NULL
 );
+INSERT INTO Staff_Page VALUES
+('events', 'write'), ('members', 'write'), 
+('rewards', 'none'), ('employees', 'none'), ('venues', 'none'), ('artists', 'none');
 
 -- Recreate users on every import so permission changes always apply
 DROP USER IF EXISTS 'concert_staff'@'localhost';
@@ -487,39 +497,29 @@ CREATE USER 'concert_manager'@'localhost' IDENTIFIED BY 'manager_pass_123';
 -- creating/dropping tables, views, triggers and routines)
 GRANT ALL PRIVILEGES ON ConcertTicketDB.* TO 'concert_manager'@'localhost';
 
--- STAFF, read only: reference data
-GRANT SELECT ON ConcertTicketDB.Reward_Tier        TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.Venue              TO 'concert_staff'@'localhost';
+-- STAFF, read only: reference data, bookings and the views
+GRANT SELECT ON ConcertTicketDB.Reward_Tier   TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.Venue         TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.Booking       TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.loyalty       TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.tier_summary  TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.event_tickets TO 'concert_staff'@'localhost';
 
--- STAFF, manage events (Events page): add / edit / remove events and their lineups,
--- and create a new artist on the fly. No UPDATE/DELETE on Performer.
+-- STAFF, read + write (add / edit / remove rows): the tables the Events page uses
 GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Concert           TO 'concert_staff'@'localhost';
-GRANT SELECT, INSERT, DELETE         ON ConcertTicketDB.Concert_Performer TO 'concert_staff'@'localhost';
-GRANT SELECT, INSERT                 ON ConcertTicketDB.Performer         TO 'concert_staff'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Concert_Performer TO 'concert_staff'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Performer         TO 'concert_staff'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Ticket            TO 'concert_staff'@'localhost';
 
--- STAFF, manage members (Members page): add / remove members, and edit everything EXCEPT the
--- reward tier. UPDATE is granted per column on purpose: only managers may change tier_id.
--- (The page only removes a member who has no bookings. The auto_upgrade trigger still changes
--- tiers as members buy tickets, because triggers run with the table owner's rights.)
+-- STAFF, members: view, add, edit and remove. UPDATE is granted per column on purpose, so staff
+-- can edit everything EXCEPT the reward tier (tier_id). Only managers may change tier_id.
+-- (The auto_upgrade trigger still changes tiers as members buy tickets, because
+-- triggers run with the table owner's rights.)
 GRANT SELECT, INSERT, DELETE ON ConcertTicketDB.Customer TO 'concert_staff'@'localhost';
 GRANT UPDATE (name, age, sex, contact_number) ON ConcertTicketDB.Customer TO 'concert_staff'@'localhost';
 
--- STAFF, read + add + edit (no DELETE): bookings
-GRANT SELECT, INSERT, UPDATE ON ConcertTicketDB.Booking  TO 'concert_staff'@'localhost';
--- Ticket also gets DELETE: the Events page removes UNSOLD tickets when an event's
--- ticket count is lowered or the event is removed (the page never deletes sold ones).
-GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Ticket TO 'concert_staff'@'localhost';
-
--- STAFF: may open the views and run saved queries / routines
-GRANT SELECT ON ConcertTicketDB.loyalty        TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.tier_summary   TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.event_tickets  TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.Saved_Query    TO 'concert_staff'@'localhost';
-GRANT EXECUTE ON PROCEDURE ConcertTicketDB.Get_Customer_Bookings TO 'concert_staff'@'localhost';
-GRANT EXECUTE ON FUNCTION  ConcertTicketDB.Get_Concert_Revenue   TO 'concert_staff'@'localhost';
-
--- STAFF gets NO access to: Employee (pay data), no DELETE on Booking, and no
--- CREATE, DROP, ALTER or TRIGGER privileges anywhere.
+-- STAFF gets NO access to Employee (pay data), and no CREATE, DROP, ALTER or
+-- TRIGGER privileges anywhere.
 
 FLUSH PRIVILEGES;
 
