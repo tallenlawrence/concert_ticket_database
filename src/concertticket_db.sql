@@ -136,10 +136,10 @@ INSERT INTO Concert VALUES
 
 INSERT INTO Customer VALUES
 (50041, 'Alex Johnson', 24, 'Male', '8154043782', 101),
-(50042, 'Taylor Smith', 28, 'Female', '4043785657', 103),
-(50043, 'Jordan Williams', 22, 'Male', '4152222956', 102),
+(50042, 'Taylor Smith', 28, 'Female', '4043785657', 101),
+(50043, 'Jordan Williams', 22, 'Male', '4152222956', 101),
 (50044, 'Morgan Davis', 31, 'Female', '3133334044', 101),
-(50055, 'Casey Brown', 26, 'Male', '2222222222', 104);
+(50055, 'Casey Brown', 26, 'Male', '2222222222', 101);
 
 INSERT INTO Booking VALUES
 (44000, 3002, '2026-10-03 08:23:31', 'Visa', 50041),
@@ -153,6 +153,7 @@ INSERT INTO Ticket VALUES
 (62032, 'VIP', 'A320', 125.35, 'Active', 44001, 30043),
 (62033, 'Regular', 'B2402', 45.45, 'Active', 44002, 30044),
 (62034, 'Regular', 'B2403', 45.45, 'Active', 44002, 30044),
+(62038, 'Regular', 'B2404', 45.45, 'Active', NULL, 30044),
 (62035, 'VIP', 'A300', 345.25, 'Active', 44003, 30040),
 (62036, 'Floor', 'FLOOR', 25.34, 'Active', 44004, 30041),
 (62037, 'Floor', 'FLOOR', 25.34, 'Active', NULL, 30041);
@@ -229,67 +230,135 @@ DELIMITER ;
 
 
 -- Trigger - set concert sold_out to true if all tickets become unavailable
-DROP TRIGGER IF EXISTS update_ticket;
-DELIMITER $$
+USE ConcertTicketDB;
 
-CREATE TRIGGER update_ticket
-AFTER UPDATE ON Ticket
-FOR EACH ROW
+-- Works out how many tickets a member holds and puts them on the highest tier
+-- whose minimum (Reward_Tier.threshold) they have reached.
+DROP PROCEDURE IF EXISTS refresh_member_tier;
+DELIMITER $$
+CREATE PROCEDURE refresh_member_tier(IN p_customer_id INT)
 BEGIN
-    IF(SELECT COUNT(booking_id) = COUNT(*) FROM Ticket WHERE concert_id = NEW.concert_id)
-    THEN
-        UPDATE Concert
-            SET sold_out = TRUE WHERE concert_id = NEW.concert_id;
+    DECLARE t_total INT;
+    DECLARE new_tier INT;
+
+    SELECT COUNT(*) INTO t_total
+    FROM Ticket t
+    JOIN Booking b ON b.booking_id = t.booking_id
+    WHERE b.customer_id = p_customer_id;
+
+    SELECT tier_id INTO new_tier
+    FROM Reward_Tier
+    WHERE threshold <= t_total
+    ORDER BY threshold DESC
+    LIMIT 1;
+
+    IF new_tier IS NOT NULL THEN
+        UPDATE Customer
+        SET tier_id = new_tier
+        WHERE customer_id = p_customer_id AND tier_id <> new_tier;
     END IF;
 END$$
 DELIMITER ;
 
+-- 1) A ticket is created already attached to a booking
+DROP TRIGGER IF EXISTS auto_upgrade;
+DELIMITER $$
+CREATE TRIGGER auto_upgrade
+AFTER INSERT ON Ticket
+FOR EACH ROW
+BEGIN
+    DECLARE c_customer_id INT;
+
+    IF NEW.booking_id IS NOT NULL THEN
+        SELECT customer_id INTO c_customer_id FROM Booking WHERE booking_id = NEW.booking_id;
+        CALL refresh_member_tier(c_customer_id);
+    END IF;
+END$$
+DELIMITER ;
+
+-- 2) An existing ticket gets a booking (a sale), or loses one (a refund / reopen)
+DROP TRIGGER IF EXISTS auto_upgrade_on_update;
+DELIMITER $$
+CREATE TRIGGER auto_upgrade_on_update
+AFTER UPDATE ON Ticket
+FOR EACH ROW
+BEGIN
+    DECLARE new_customer INT;
+    DECLARE old_customer INT;
+
+    IF NOT (NEW.booking_id <=> OLD.booking_id) THEN
+        IF NEW.booking_id IS NOT NULL THEN
+            SELECT customer_id INTO new_customer FROM Booking WHERE booking_id = NEW.booking_id;
+            CALL refresh_member_tier(new_customer);
+        END IF;
+        IF OLD.booking_id IS NOT NULL THEN
+            SELECT customer_id INTO old_customer FROM Booking WHERE booking_id = OLD.booking_id;
+            CALL refresh_member_tier(old_customer);
+        END IF;
+    END IF;
+END$$
+DELIMITER ;
 
 -- Trigger - clear the sold_out flag when a ticket's booking is removed (booking_id set back to NULL)
-DROP TRIGGER IF EXISTS ticket_reopen;
-DELIMITER $$
+USE ConcertTicketDB;
 
-CREATE TRIGGER ticket_reopen
+-- Sets Concert.sold_out for one concert: TRUE when it has tickets and every one has a booking,
+-- otherwise FALSE.
+DROP PROCEDURE IF EXISTS refresh_sold_out;
+DELIMITER $$
+CREATE PROCEDURE refresh_sold_out(IN p_concert_id INT)
+BEGIN
+    DECLARE total INT;
+    DECLARE sold INT;
+
+    SELECT COUNT(*), COUNT(booking_id) INTO total, sold
+    FROM Ticket
+    WHERE concert_id = p_concert_id;
+
+    UPDATE Concert
+    SET sold_out = (total > 0 AND sold = total)
+    WHERE concert_id = p_concert_id;
+END$$
+DELIMITER ;
+
+-- Replace the two old triggers with versions that react to every ticket change
+DROP TRIGGER IF EXISTS update_ticket;
+DROP TRIGGER IF EXISTS ticket_reopen;
+DROP TRIGGER IF EXISTS sold_out_on_insert;
+DROP TRIGGER IF EXISTS sold_out_on_update;
+DROP TRIGGER IF EXISTS sold_out_on_delete;
+
+DELIMITER $$
+CREATE TRIGGER sold_out_on_insert
+AFTER INSERT ON Ticket
+FOR EACH ROW
+BEGIN
+    CALL refresh_sold_out(NEW.concert_id);
+END$$
+
+-- Any update to a ticket (booking added or removed, status or price changed, moved to another concert)
+CREATE TRIGGER sold_out_on_update
 AFTER UPDATE ON Ticket
 FOR EACH ROW
 BEGIN
-    IF OLD.booking_id IS NOT NULL AND NEW.booking_id IS NULL THEN
-        UPDATE Concert
-            SET sold_out = FALSE WHERE concert_id = NEW.concert_id;
+    CALL refresh_sold_out(NEW.concert_id);
+    IF NOT (OLD.concert_id <=> NEW.concert_id) THEN
+        CALL refresh_sold_out(OLD.concert_id);
     END IF;
 END$$
-DELIMITER ;
 
-
--- Trigger - warn (and stop the insert) when an event would get more tickets than its venue holds
-DROP TRIGGER IF EXISTS ticket_capacity_check;
-DELIMITER $$
-
-CREATE TRIGGER ticket_capacity_check
-BEFORE INSERT ON Ticket
+CREATE TRIGGER sold_out_on_delete
+AFTER DELETE ON Ticket
 FOR EACH ROW
 BEGIN
-    DECLARE v_capacity INT;
-    DECLARE v_count INT;
-    DECLARE v_msg VARCHAR(128);
-
-    SELECT v.capacity INTO v_capacity
-    FROM Concert c
-    JOIN Venue v ON v.venue_id = c.venue_id
-    WHERE c.concert_id = NEW.concert_id;
-
-    SELECT COUNT(*) INTO v_count
-    FROM Ticket
-    WHERE concert_id = NEW.concert_id;
-
-    IF v_capacity IS NOT NULL AND v_count >= v_capacity THEN
-        SET v_msg = CONCAT('Warning: venue capacity exceeded - this venue holds only ', v_capacity, ' tickets.');
-        SIGNAL SQLSTATE '45000'
-        SET MESSAGE_TEXT = v_msg;
-    END IF;
+    CALL refresh_sold_out(OLD.concert_id);
 END$$
 DELIMITER ;
 
+-- One-time fix for events already in the database
+UPDATE Concert c
+SET c.sold_out = EXISTS (SELECT 1 FROM Ticket t WHERE t.concert_id = c.concert_id)
+            AND NOT EXISTS (SELECT 1 FROM Ticket t WHERE t.concert_id = c.concert_id AND t.booking_id IS NULL);
 
 -- testing trigger
 
@@ -531,3 +600,5 @@ FLUSH PRIVILEGES;
 -- SELECT * FROM Booking;
 -- SELECT * FROM Ticket;
 -- SELECT * FROM Employee;
+
+-- Claude used for modifying triggers and views to better align with website functionality.
