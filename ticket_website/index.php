@@ -7,42 +7,150 @@ session_start();
    ------------------------------------------------------------
    - Everyone starts as STAFF. Switching to MANAGER needs the password.
    - Manager = full access (uses the db.php connection).
-   - Staff   = limited. Besides the UI limits below, staff connects to MySQL
-     as the limited user created at the bottom of the .sql file, so the
-     database itself also refuses anything staff shouldn't do.
-   To change staff permissions, edit $STAFF_TABLES here AND the GRANTs
-   in the .sql file.
+   - Staff   = limited. Staff connects to MySQL as the limited user created at the
+     bottom of the .sql file. What that user may read/write is set by a manager on
+     the Permissions page (Admin tools), which runs GRANT / REVOKE on that user.
    ============================================================ */
 define('MANAGER_PASS_SHA256', 'f8b6a971ee769eeb6134c9d6c18b07521fc6a2e1da7b1c7eb2f437d8c90027e3');
 $STAFF_DB = ['user' => 'concert_staff', 'pass' => 'staff_pass_123'];
 
-// Tables staff can see. 'r' = read only, 'rw' = read + add + edit (never delete).
-// Anything not listed (e.g. Employee) is hidden from staff.
-$STAFF_TABLES = [
-    'Reward_Tier'       => 'r',
-    'Venue'             => 'r',
-    'Concert'           => 'r',
-    'Performer'         => 'r',
-    'Concert_Performer' => 'r',
-    'Customer'          => 'rw',
-    'Booking'           => 'rw',
-    'Ticket'            => 'rw',
+// Pages everyone can open. Managers also get the Admin tools (see the sidebar).
+// Pages in the main menu. Managers always see all of them; staff only see the ones a manager turns on.
+$STAFF_PAGES = ['events', 'members', 'rewards', 'employees', 'venues', 'artists'];
+$ADMIN_PAGES = ['home', 'tables', 'permissions', 'triggers'];
+// Which staff pages are on by default: none / read (view only) / write (view + add, edit, remove)
+$DEFAULT_PAGES = ['events' => 'write', 'members' => 'write', 'rewards' => 'none', 'employees' => 'none', 'venues' => 'none', 'artists' => 'none'];
+$PAGE_LEVELS = $DEFAULT_PAGES;   // replaced with the saved settings once the database is open
+
+// Recommended staff access (used when the Permissions page is reset, and as a fallback if the
+// staff database user is missing). 'read' = look only, 'write' = add / edit / remove rows.
+$DEFAULT_ACCESS = [
+    'reward_tier' => 'read',  'venue' => 'read',   'booking' => 'read',
+    'concert' => 'write',     'concert_performer' => 'write', 'performer' => 'write',
+    'ticket' => 'write',      'customer' => 'write',
+    'employee' => 'none',
+    'loyalty' => 'read',      'tier_summary' => 'read',       'event_tickets' => 'read',
 ];
-// Pages everyone can open. Managers also get the raw database tools (Admin tools in the sidebar).
-$STAFF_PAGES = ['events', 'members'];
-$ADMIN_PAGES = ['home', 'rewards', 'tables', 'queries', 'views', 'triggers'];
+// Columns staff can never update, even on a table they have write access to.
+$STAFF_LOCKED_COLUMNS = ['customer' => ['tier_id']];
+// Manager pages for Employees / Venues / Artists (one generic list + add/edit/remove page each).
+// field types: text, int, dec (money), fk (pick from another table)
+$ENT = [
+    'employees' => [
+        'table' => 'Employee', 'pk' => 'employee_id', 'label' => 'employee', 'plural' => 'Employees', 'order' => 'e.name',
+        'select' => 'SELECT e.*, v.venue_name FROM Employee e JOIN Venue v ON v.venue_id = e.venue_id',
+        'alias' => 'e', 'search' => ['e.name', 'e.role'], 'filter' => ['col' => 'e.venue_id', 'label' => 'Venue', 'kind' => 'venue'],
+        'fields' => [
+            ['name' => 'name', 'label' => 'Name', 'type' => 'text', 'max' => 100, 'req' => true],
+            ['name' => 'role', 'label' => 'Role', 'type' => 'text', 'max' => 100, 'req' => true],
+            ['name' => 'pay_per_concert', 'label' => 'Pay per concert ($)', 'type' => 'dec', 'req' => true, 'show' => 'money'],
+            ['name' => 'venue_id', 'label' => 'Venue', 'type' => 'fk', 'req' => true, 'show' => 'venue_name'],
+        ],
+        'refs' => [],
+    ],
+    'venues' => [
+        'table' => 'Venue', 'pk' => 'venue_id', 'label' => 'venue', 'plural' => 'Venues', 'order' => 'v.venue_name',
+        'select' => 'SELECT v.* FROM Venue v',
+        'alias' => 'v', 'search' => ['v.venue_name', 'v.city'], 'filter' => ['col' => 'v.state', 'label' => 'State', 'kind' => 'distinct'],
+        'fields' => [
+            ['name' => 'venue_name', 'label' => 'Venue name', 'type' => 'text', 'max' => 100, 'req' => true],
+            ['name' => 'city', 'label' => 'City', 'type' => 'text', 'max' => 100, 'req' => false],
+            ['name' => 'state', 'label' => 'State', 'type' => 'text', 'max' => 100, 'req' => false],
+            ['name' => 'capacity', 'label' => 'Capacity', 'type' => 'int', 'req' => true],
+            ['name' => 'fixed_cost', 'label' => 'Fixed cost ($)', 'type' => 'dec', 'req' => false, 'show' => 'money'],
+        ],
+        'counts' => [['n_events', 'Events', 'SELECT venue_id AS k, COUNT(*) AS c FROM Concert GROUP BY venue_id'],
+                     ['n_employees', 'Employees', 'SELECT venue_id AS k, COUNT(*) AS c FROM Employee GROUP BY venue_id']],
+        'refs' => [['Concert', 'venue_id', 'event(s)'], ['Employee', 'venue_id', 'employee(s)']],
+    ],
+    'artists' => [
+        'table' => 'Performer', 'pk' => 'performer_id', 'label' => 'artist', 'plural' => 'Artists', 'order' => 'p.performer_name',
+        'select' => 'SELECT p.* FROM Performer p',
+        'alias' => 'p', 'search' => ['p.performer_name'], 'filter' => ['col' => 'p.genre', 'label' => 'Genre', 'kind' => 'distinct'],
+        'fields' => [
+            ['name' => 'performer_name', 'label' => 'Artist name', 'type' => 'text', 'max' => 100, 'req' => true],
+            ['name' => 'genre', 'label' => 'Genre', 'type' => 'text', 'max' => 100, 'req' => false],
+        ],
+        'counts' => [['n_events', 'Events', 'SELECT performer_id AS k, COUNT(*) AS c FROM Concert_Performer GROUP BY performer_id']],
+        'refs' => [['Concert_Performer', 'performer_id', 'event(s)']],
+    ],
+];
+function entQs($q, $f) {
+    $s = '';
+    if ($q !== '') $s .= '&q=' . urlencode($q);
+    if ($f !== '') $s .= '&f=' . urlencode($f);
+    return $s;
+}
+
+// Relations each staff page must be able to READ (otherwise the page shows an "access limited" notice)
+$PAGE_NEEDS = [
+    'events'    => ['concert', 'venue', 'performer', 'concert_performer', 'ticket'],
+    'members'   => ['customer', 'reward_tier', 'booking', 'ticket'],
+    'rewards'   => ['reward_tier'],
+    'employees' => ['employee', 'venue'],
+    'venues'    => ['venue'],
+    'artists'   => ['performer'],
+];
+// Relations a page needs WRITE access on for its add / edit / remove options
+$PAGE_WRITE = [
+    'events'    => ['concert', 'concert_performer', 'ticket'],
+    'members'   => ['customer'],
+    'rewards'   => ['reward_tier'],
+    'employees' => ['employee'],
+    'venues'    => ['venue'],
+    'artists'   => ['performer'],
+];
+// Which pages use each relation (shown on the Permissions page)
+$USED_BY = [
+    'concert' => 'Events', 'venue' => 'Events, Venues, Employees', 'performer' => 'Events, Artists', 'concert_performer' => 'Events',
+    'ticket' => 'Events, Members', 'event_tickets' => 'Events (View tickets)', 'customer' => 'Members',
+    'reward_tier' => 'Members, Rewards', 'booking' => 'Members', 'employee' => 'Employees',
+];
+// Staff access levels read from the database: lowercase relation name => none|read|write
+$ACCESS = [];
 
 function isManager() { return ($_SESSION['role'] ?? 'staff') === 'manager'; }
 function roleName()  { return isManager() ? 'manager' : 'staff'; }
 function canRead($t) {
-    global $STAFF_TABLES;
-    return isManager() || isset($STAFF_TABLES[$t]);
+    global $ACCESS;
+    return isManager() || (($ACCESS[strtolower($t)] ?? 'none') !== 'none');
 }
-function canWrite($t) {   // add + edit records
-    global $STAFF_TABLES;
-    return isManager() || (($STAFF_TABLES[$t] ?? '') === 'rw');
+function canWrite($t) {   // add + edit + remove rows
+    global $ACCESS;
+    return isManager() || (($ACCESS[strtolower($t)] ?? 'none') === 'write');
 }
 function canDelete() { return isManager(); }
+// Page-level switches (set on the Permissions page) on top of the table permissions
+function pageCanRead($p) {
+    global $PAGE_LEVELS, $PAGE_NEEDS;
+    return isManager() || (($PAGE_LEVELS[$p] ?? 'none') !== 'none' && !missingAccess($PAGE_NEEDS[$p] ?? ['-'], 'read'));
+}
+function pageCanWrite($p) {
+    global $PAGE_LEVELS, $PAGE_WRITE;
+    return isManager() || (pageCanRead($p) && ($PAGE_LEVELS[$p] ?? 'none') === 'write' && !missingAccess($PAGE_WRITE[$p] ?? ['-'], 'write'));
+}
+function loadPageLevels($conn) {
+    global $DEFAULT_PAGES;
+    $lv = $DEFAULT_PAGES;
+    try {
+        $conn->query("CREATE TABLE IF NOT EXISTS Staff_Page (page_name VARCHAR(30) PRIMARY KEY, access_level VARCHAR(5) NOT NULL)");
+        foreach ($conn->query("SELECT page_name, access_level FROM Staff_Page")->fetch_all(MYSQLI_ASSOC) as $r) {
+            if (isset($DEFAULT_PAGES[$r['page_name']]) && in_array($r['access_level'], ['none', 'read', 'write'], true)) $lv[$r['page_name']] = $r['access_level'];
+        }
+    } catch (mysqli_sql_exception $e) { /* keep the defaults */ }
+    return $lv;
+}
+function savePageLevels($conn, array $lv) {
+    $conn->query("CREATE TABLE IF NOT EXISTS Staff_Page (page_name VARCHAR(30) PRIMARY KEY, access_level VARCHAR(5) NOT NULL)");
+    $st = $conn->prepare("REPLACE INTO Staff_Page (page_name, access_level) VALUES (?, ?)");
+    foreach ($lv as $name => $level) { $st->bind_param('ss', $name, $level); $st->execute(); }
+}
+// Names from $rels that the current user can't read / write
+function missingAccess(array $rels, $mode) {
+    $miss = [];
+    foreach ($rels as $r) if (!($mode === 'write' ? canWrite($r) : canRead($r))) $miss[] = $r;
+    return $miss;
+}
 
 if (!isset($_SESSION['role'])) $_SESSION['role'] = 'staff';
 
@@ -87,135 +195,255 @@ function getCols($conn, $t) {
     }
     return [$cols, $pks];
 }
-function runSql($conn, $sql) {
-    $out = ['h' => [], 'r' => [], 'err' => '', 'note' => ''];
-    try {
-        $res = $conn->query($sql);
-        if ($res instanceof mysqli_result) {
-            $out['h'] = array_column($res->fetch_fields(), 'name');
-            $out['r'] = $res->fetch_all(MYSQLI_ASSOC);
-            $res->free();
-        } else {
-            $out['note'] = "OK. Rows affected: " . $conn->affected_rows;
-        }
-        // flush extra result sets (needed after CALL)
-        while ($conn->more_results()) {
-            $conn->next_result();
-            $x = $conn->store_result();
-            if ($x) $x->free();
-        }
-    } catch (mysqli_sql_exception $e) {
-        $out['err'] = $e->getMessage();
-    }
-    return $out;
-}
-function listViews($conn) {
-    $r = $conn->query("SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME");
-    return array_column($r->fetch_all(MYSQLI_ASSOC), 'TABLE_NAME');
-}
 function listTriggers($conn) {
     $r = $conn->query("SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, EVENT_OBJECT_TABLE, ACTION_STATEMENT
                        FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME");
     return $r->fetch_all(MYSQLI_ASSOC);
 }
-function getSavedQuery($conn, $id) {
-    $st = $conn->prepare("SELECT * FROM Saved_Query WHERE query_id = ?");
-    $st->bind_param("i", $id);
-    $st->execute();
-    return $st->get_result()->fetch_assoc();
+
+// Quote a table / column name for SQL
+function bq($name) { return '`' . str_replace('`', '``', (string)$name) . '`'; }
+
+// Pretty spelling for relation names (some servers store table names in lowercase)
+function displayName($name) {
+    static $known = ['Reward_Tier', 'Venue', 'Concert', 'Customer', 'Booking', 'Ticket', 'Performer',
+                     'Concert_Performer', 'Employee', 'loyalty', 'tier_summary', 'event_tickets'];
+    foreach ($known as $k) if (strcasecmp($k, $name) === 0) return $k;
+    return $name;
 }
 
-/* ============================================================
-   BOOTSTRAP: Saved_Query table (stores the saved queries)
-   ============================================================ */
-$conn->query("CREATE TABLE IF NOT EXISTS Saved_Query (
-    query_id INT AUTO_INCREMENT PRIMARY KEY,
-    label VARCHAR(150) NOT NULL,
-    description VARCHAR(500),
-    sql_text TEXT NOT NULL
-)");
-
-$seed = [
-    ["Q1: Upcoming Shows at Gabe's",
-     "Lists every future concert at Gabe's with date, start time and all performers in one comma-separated list. LEFT JOINs + GROUP_CONCAT.",
-<<<'SQL'
-SELECT 
-    c.concert_id, 
-    c.concert_date, 
-    c.start_time, 
-    GROUP_CONCAT(p.performer_name SEPARATOR ', ') AS performers
-FROM Concert c
-LEFT JOIN Concert_Performer o ON c.concert_id = o.concert_id
-LEFT JOIN Performer p ON o.performer_id = p.performer_id
-WHERE c.venue_id = 20005
-AND c.concert_date > CURRENT_DATE
-GROUP BY c.concert_id, c.concert_date, c.start_time;
-SQL
-    ],
-    ["Q2: Tyler, the Creator Shows",
-     "All upcoming concerts for Tyler, the Creator with venue name, state and city. Joins Concert, Concert_Performer and Venue.",
-<<<'SQL'
-SELECT c.concert_id, c.concert_date,
-    v.venue_name, v.state, v.city
-FROM Concert c
-JOIN Concert_Performer p ON c.concert_id = p.concert_id
-JOIN Venue v ON v.venue_id = c.venue_id
-WHERE p.performer_id = 80014
-AND c.concert_date > CURRENT_DATE;
-SQL
-    ],
-    ["Q3: Booking #44002 Total",
-     "Ticket count and total cost for booking 44002. Aggregate (COUNT, SUM) on Ticket.",
-<<<'SQL'
-SELECT COUNT(*) AS ticket_count, SUM(t.price) AS total_cost
-FROM Ticket t
-WHERE t.booking_id = 44002;
-SQL
-    ],
-    ["Q4: Concert Sales & Revenue",
-     "Tickets sold and total revenue per concert. Join + aggregate grouped by concert.",
-<<<'SQL'
-SELECT
-    c.concert_id,
-    c.concert_date,
-    COUNT(t.ticket_id) AS tickets_sold,
-    SUM(t.price) AS total_revenue
-FROM Concert c
-JOIN Ticket t ON c.concert_id = t.concert_id
-GROUP BY c.concert_id, c.concert_date;
-SQL
-    ],
-    ["Q5: Above-Average Buyers",
-     "Customers who bought more tickets than average. Uses the loyalty view and a subquery.",
-<<<'SQL'
-SELECT
-    customer_id,
-    name,
-    total_tick_bought,
-    current_tier
-FROM loyalty
-WHERE total_tick_bought > (
-    SELECT AVG(total_tick_bought)
-    FROM loyalty
-);
-SQL
-    ],
-    ["Procedure: Get_Customer_Bookings",
-     "Calls the stored procedure for one customer's bookings and tickets. Edit the ID in the SQL to change customer.",
-     "CALL Get_Customer_Bookings(50042);"
-    ],
-    ["Function: Get_Concert_Revenue",
-     "Calls the stored function for one concert's total ticket revenue. Edit the ID in the SQL to change concert.",
-     "SELECT Get_Concert_Revenue(30043) AS total_revenue;"
-    ],
-];
-$cnt = (int)$conn->query("SELECT COUNT(*) AS c FROM Saved_Query")->fetch_assoc()['c'];
-if ($cnt === 0) {
-    $st = $conn->prepare("INSERT INTO Saved_Query (label, description, sql_text) VALUES (?, ?, ?)");
-    foreach ($seed as $s) {
-        $st->bind_param("sss", $s[0], $s[1], $s[2]);
-        $st->execute();
+// All tables and views in this database: [ ['name' => ..., 'type' => 'table'|'view'], ... ]
+function listRelations($conn) {
+    $out = [];
+    $r = $conn->query("SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_TYPE, TABLE_NAME");
+    foreach ($r->fetch_all(MYSQLI_ASSOC) as $row) {
+        if (in_array(strtolower($row['TABLE_NAME']), ['saved_query', 'staff_page'], true)) continue;   // left over from an older version
+        $out[] = ['name' => $row['TABLE_NAME'], 'type' => $row['TABLE_TYPE'] === 'VIEW' ? 'view' : 'table'];
     }
+    return $out;
+}
+
+// Primary key / foreign key facts about one table (keys are lowercase column names)
+function keyInfo($conn, $table) {
+    $info = ['pk' => [], 'fk' => [], 'refd' => []];
+    $st = $conn->prepare("SELECT COLUMN_NAME, CONSTRAINT_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+                          FROM information_schema.KEY_COLUMN_USAGE
+                          WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(?)");
+    $st->bind_param("s", $table); $st->execute();
+    foreach ($st->get_result()->fetch_all(MYSQLI_ASSOC) as $r) {
+        $c = strtolower($r['COLUMN_NAME']);
+        if ($r['CONSTRAINT_NAME'] === 'PRIMARY') $info['pk'][$c] = true;
+        elseif ($r['REFERENCED_TABLE_NAME'] !== null) $info['fk'][$c] = $r['REFERENCED_TABLE_NAME'] . '.' . $r['REFERENCED_COLUMN_NAME'];
+    }
+    $st = $conn->prepare("SELECT REFERENCED_COLUMN_NAME, TABLE_NAME
+                          FROM information_schema.KEY_COLUMN_USAGE
+                          WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_SCHEMA = DATABASE()
+                            AND LOWER(REFERENCED_TABLE_NAME) = LOWER(?)");
+    $st->bind_param("s", $table); $st->execute();
+    foreach ($st->get_result()->fetch_all(MYSQLI_ASSOC) as $r) $info['refd'][strtolower($r['REFERENCED_COLUMN_NAME'])] = $r['TABLE_NAME'];
+    return $info;
+}
+
+// Columns the Events / Members / Rewards pages read or write. Removing one would break the site.
+$SITE_COLUMNS = [
+    'concert'     => ['concert_date', 'start_time', 'sold_out'],
+    'ticket'      => ['seat_type', 'seat_num', 'price', 'ticket_status'],
+    'venue'       => ['venue_name', 'city', 'state', 'capacity', 'fixed_cost'],
+    'performer'   => ['performer_name', 'genre'],
+    'employee'    => ['name', 'role', 'pay_per_concert'],
+    'customer'    => ['name', 'age', 'sex', 'contact_number'],
+    'booking'     => ['booking_number', 'purchase_date', 'payment_method'],
+    'reward_tier' => ['tier_name', 'threshold', 'perk'],
+];
+
+// Why a column may NOT be removed or renamed (empty string = it can be)
+function columnLockReason($conn, $table, $col) {
+    global $SITE_COLUMNS;
+    $k = keyInfo($conn, $table);
+    $c = strtolower($col);
+    if (isset($k['pk'][$c]))   return 'it is part of the primary key.';
+    if (isset($k['fk'][$c]))   return 'it is a foreign key (it points to ' . $k['fk'][$c] . ').';
+    if (isset($k['refd'][$c])) return 'another table (' . $k['refd'][$c] . ') has a foreign key pointing at it.';
+    if (in_array($c, $SITE_COLUMNS[strtolower($table)] ?? [], true)) return 'the Events / Members / Rewards pages use it.';
+    return '';
+}
+
+// Split an ALTER TABLE statement into its comma-separated clauses (quote- and bracket-aware).
+// Sets $err when the text has comments, extra statements or an unclosed quote.
+function alterClauses($sql, &$err) {
+    $err = '';
+    $clauses = []; $cur = ''; $depth = 0; $q = '';
+    $n = strlen($sql);
+    for ($i = 0; $i < $n; $i++) {
+        $ch = $sql[$i];
+        if ($q !== '') {
+            $cur .= $ch;
+            if ($ch === '\\' && $q !== '`' && $i + 1 < $n) { $cur .= $sql[++$i]; continue; }
+            if ($ch === $q) {
+                if ($i + 1 < $n && $sql[$i + 1] === $q) $cur .= $sql[++$i];
+                else $q = '';
+            }
+            continue;
+        }
+        if ($ch === "'" || $ch === '"' || $ch === '`') { $q = $ch; $cur .= $ch; continue; }
+        if ($ch === '#' || ($ch === '-' && $i + 1 < $n && $sql[$i + 1] === '-') || ($ch === '/' && $i + 1 < $n && $sql[$i + 1] === '*')) {
+            $err = 'Comments are not allowed in this box.'; return [];
+        }
+        if ($ch === ';') {
+            if (trim(substr($sql, $i + 1)) !== '') { $err = 'Run one statement at a time.'; return []; }
+            break;
+        }
+        if ($ch === '(') $depth++;
+        if ($ch === ')') $depth--;
+        if ($ch === ',' && $depth === 0) { $clauses[] = trim($cur); $cur = ''; continue; }
+        $cur .= $ch;
+    }
+    if ($q !== '') { $err = 'A quote was never closed.'; return []; }
+    $clauses[] = trim($cur);
+    return $clauses;
+}
+
+// Check a hand-written ALTER TABLE for $table. Returns an error message, or '' when it is allowed.
+// Primary keys and foreign keys can never be dropped (or renamed) from here.
+function checkAlterSql($conn, $table, $sql) {
+    $sql = trim($sql);
+    if (!preg_match('/^ALTER\s+TABLE\s+(?:`((?:[^`]|``)+)`|([A-Za-z0-9_$]+))\s+(.+)$/is', $sql, $m)) {
+        return 'The SQL must start with ALTER TABLE ' . bq($table) . ' followed by what to change.';
+    }
+    $named = $m[1] !== '' ? str_replace('``', '`', $m[1]) : $m[2];
+    if (strcasecmp($named, $table) !== 0) return 'This box only changes ' . bq($table) . '. Use the box on that table\'s own page for other tables.';
+    $err = '';
+    $clauses = alterClauses($m[3], $err);
+    if ($err !== '') return $err;
+
+    $id = '(`(?:[^`]|``)+`|[A-Za-z0-9_$]+)';
+    $unq = function ($x) { return $x !== '' && $x[0] === '`' ? str_replace('``', '`', substr($x, 1, -1)) : $x; };
+    foreach ($clauses as $c) {
+        $c = trim($c);
+        if ($c === '') return 'There is nothing to change in that statement.';
+        if (preg_match('/^DROP\s+PRIMARY\s+KEY\b/i', $c)) return 'Primary keys can\'t be removed.';
+        if (preg_match('/^DROP\s+FOREIGN\s+KEY\b/i', $c)) return 'Foreign keys can\'t be removed.';
+        if (preg_match('/^DROP\s+CONSTRAINT\s+' . $id . '/i', $c, $mm)) {
+            $cn = $unq($mm[1]);
+            $st = $conn->prepare("SELECT CONSTRAINT_TYPE FROM information_schema.TABLE_CONSTRAINTS
+                                  WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(?) AND CONSTRAINT_NAME = ?");
+            $st->bind_param("ss", $table, $cn); $st->execute();
+            $row = $st->get_result()->fetch_assoc();
+            if ($row && in_array($row['CONSTRAINT_TYPE'], ['PRIMARY KEY', 'FOREIGN KEY'], true)) {
+                return ($row['CONSTRAINT_TYPE'] === 'PRIMARY KEY' ? 'Primary' : 'Foreign') . ' keys can\'t be removed.';
+            }
+            continue;
+        }
+        if (preg_match('/^DROP\s+(?:INDEX|KEY)\s+' . $id . '/i', $c, $mm)) {
+            if (strcasecmp($unq($mm[1]), 'PRIMARY') === 0) return 'Primary keys can\'t be removed.';
+            continue;
+        }
+        if (preg_match('/^DROP\s+(?:CHECK|PARTITION)\b/i', $c)) continue;
+        if (preg_match('/^DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?' . $id . '/i', $c, $mm)) {
+            $col = $unq($mm[1]);
+            $why = columnLockReason($conn, $table, $col);
+            if ($why !== '') return 'Can\'t remove ' . bq($col) . ': ' . $why;
+            continue;
+        }
+        if (preg_match('/^RENAME\s+(?:TO|AS)\b/i', $c)) return 'Renaming the table would break the site.';
+        if (preg_match('/^RENAME\s+COLUMN\s+' . $id . '\s+TO\s+/i', $c, $mm)) {
+            $why = columnLockReason($conn, $table, $unq($mm[1]));
+            if ($why !== '') return 'Can\'t rename ' . bq($unq($mm[1])) . ': ' . $why;
+            continue;
+        }
+        if (preg_match('/^CHANGE\s+(?:COLUMN\s+)?' . $id . '\s+' . $id . '/i', $c, $mm) && strcasecmp($unq($mm[1]), $unq($mm[2])) !== 0) {
+            $why = columnLockReason($conn, $table, $unq($mm[1]));
+            if ($why !== '') return 'Can\'t rename ' . bq($unq($mm[1])) . ': ' . $why;
+        }
+    }
+    return '';
+}
+
+// What the staff database user can do on every table and view:
+// lowercase name => ['level' => none|read|write, 'custom' => true when the grants don't match a level exactly]
+function staffAccessDetail($conn, $user) {
+    $grantee = "'" . $user . "'@'localhost'";
+    $tp = []; $cp = [];
+    $st = $conn->prepare("SELECT TABLE_NAME, PRIVILEGE_TYPE FROM information_schema.TABLE_PRIVILEGES WHERE GRANTEE = ? AND TABLE_SCHEMA = DATABASE()");
+    $st->bind_param("s", $grantee); $st->execute();
+    foreach ($st->get_result()->fetch_all(MYSQLI_ASSOC) as $r) $tp[strtolower($r['TABLE_NAME'])][$r['PRIVILEGE_TYPE']] = true;
+    $st = $conn->prepare("SELECT TABLE_NAME, PRIVILEGE_TYPE FROM information_schema.COLUMN_PRIVILEGES WHERE GRANTEE = ? AND TABLE_SCHEMA = DATABASE()");
+    $st->bind_param("s", $grantee); $st->execute();
+    foreach ($st->get_result()->fetch_all(MYSQLI_ASSOC) as $r) $cp[strtolower($r['TABLE_NAME'])][$r['PRIVILEGE_TYPE']] = true;
+
+    $out = [];
+    foreach (listRelations($conn) as $rel) {
+        $k = strtolower($rel['name']);
+        $p = $tp[$k] ?? []; $c = $cp[$k] ?? [];
+        $sel = isset($p['SELECT']);
+        $upd = isset($p['UPDATE']) || isset($c['UPDATE']);
+        $other = array_diff(array_keys($p), ['SELECT', 'INSERT', 'UPDATE', 'DELETE']);
+        if ($sel && isset($p['INSERT']) && isset($p['DELETE']) && $upd) {
+            $level = 'write'; $custom = count($p) + (isset($p['UPDATE']) ? 0 : 1) !== 4 || $other;
+        } elseif ($sel) {
+            $level = 'read'; $custom = count($p) !== 1 || $c;
+        } else {
+            $level = 'none'; $custom = $p || $c;
+        }
+        $out[$k] = ['level' => $level, 'custom' => (bool)$custom];
+    }
+    return $out;
+}
+function staffAccessLevels($conn, $user) {
+    $out = [];
+    foreach (staffAccessDetail($conn, $user) as $k => $d) $out[$k] = $d['level'];
+    return $out;
+}
+
+// Set the staff database user's rights. $levels: relation name => none|read|write.
+function applyStaffAccess($conn, $user, array $levels, array $isView) {
+    global $STAFF_LOCKED_COLUMNS;
+    $acct = bq($user) . '@' . bq('localhost');
+    $db = bq($conn->query("SELECT DATABASE() AS d")->fetch_assoc()['d']);
+
+    // 1. column-level rights are not removed by a table-level REVOKE, so remove them one by one
+    $st = $conn->prepare("SELECT TABLE_NAME, COLUMN_NAME, PRIVILEGE_TYPE FROM information_schema.COLUMN_PRIVILEGES WHERE GRANTEE = ? AND TABLE_SCHEMA = DATABASE()");
+    $grantee = "'" . $user . "'@'localhost'";
+    $st->bind_param("s", $grantee); $st->execute();
+    $touch = array_map('strtolower', array_keys($levels));
+    foreach ($st->get_result()->fetch_all(MYSQLI_ASSOC) as $r) {
+        $priv = in_array($r['PRIVILEGE_TYPE'], ['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'], true) ? $r['PRIVILEGE_TYPE'] : '';
+        if ($priv === '' || !in_array(strtolower($r['TABLE_NAME']), $touch, true)) continue;
+        try { $conn->query("REVOKE $priv (" . bq($r['COLUMN_NAME']) . ") ON $db." . bq($r['TABLE_NAME']) . " FROM $acct"); }
+        catch (mysqli_sql_exception $e) { /* nothing to revoke */ }
+    }
+
+    // 2. every table and view: clear, then grant what was chosen
+    foreach ($levels as $rel => $lvl) {
+        $obj = "$db." . bq($rel);
+        try { $conn->query("REVOKE ALL PRIVILEGES ON $obj FROM $acct"); }
+        catch (mysqli_sql_exception $e) { /* nothing was granted */ }
+        if ($lvl === 'read' || ($lvl === 'write' && !empty($isView[$rel]))) {
+            $conn->query("GRANT SELECT ON $obj TO $acct");
+        } elseif ($lvl === 'write') {
+            $conn->query("GRANT SELECT, INSERT, DELETE ON $obj TO $acct");
+            $locked = $STAFF_LOCKED_COLUMNS[strtolower($rel)] ?? [];
+            if (!$locked) {
+                $conn->query("GRANT UPDATE ON $obj TO $acct");
+            } else {
+                $cols = [];
+                foreach (getCols($conn, $rel)[0] as $c) {
+                    if (!in_array(strtolower($c['Field']), $locked, true)) $cols[] = bq($c['Field']);
+                }
+                if ($cols) $conn->query('GRANT UPDATE (' . implode(', ', $cols) . ") ON $obj TO $acct");
+            }
+        }
+    }
+}
+
+// After a table's columns change, give staff UPDATE on the new columns (the Customer tier column stays locked)
+function refreshStaffColumns($conn, $user, $table) {
+    global $STAFF_LOCKED_COLUMNS;
+    if (!isset($STAFF_LOCKED_COLUMNS[strtolower($table)])) return;
+    try {
+        $lv = staffAccessLevels($conn, $user)[strtolower($table)] ?? 'none';
+        if ($lv === 'write') applyStaffAccess($conn, $user, [$table => 'write'], []);
+    } catch (mysqli_sql_exception $e) { /* staff user missing: nothing to refresh */ }
 }
 
 /* ============================================================
@@ -232,32 +460,49 @@ foreach ($preferred as $p) {
     if (in_array(strtolower($p), $foundLower)) $tables[] = $p;
 }
 foreach ($found as $f) {
-    if (!in_array(strtolower($f), array_map('strtolower', $tables)) && strtolower($f) !== 'saved_query') $tables[] = $f;
+    if (!in_array(strtolower($f), array_map('strtolower', $tables)) && !in_array(strtolower($f), ['saved_query', 'staff_page'], true)) $tables[] = $f;
 }
-
-// Staff only sees the tables they are allowed to read
-$tables = array_values(array_filter($tables, 'canRead'));
 
 // Staff talks to MySQL as the limited user, so the database enforces the limits too.
 // Bootstrap + table discovery above ran on the db.php connection.
 $dbWarn = '';
+$rootConn = $conn;
+$PAGE_LEVELS = loadPageLevels($rootConn);
 if (!isManager()) {
     try {
         $staffConn = new mysqli($host, $STAFF_DB['user'], $STAFF_DB['pass'], $dbname);
         $staffConn->set_charset('utf8mb4');
         $conn = $staffConn;
+        $ACCESS = staffAccessLevels($rootConn, $STAFF_DB['user']);   // what the database really lets staff do
     } catch (mysqli_sql_exception $e) {
+        $ACCESS = $DEFAULT_ACCESS;
         $dbWarn = 'Staff database user not found - only page-level limits are active. Re-import the .sql file to create it.';
     }
 }
+// Staff only sees the tables they are allowed to read
+$tables = array_values(array_filter($tables, 'canRead'));
 
 $allowedPages = isManager() ? array_merge($STAFF_PAGES, $ADMIN_PAGES) : $STAFF_PAGES;
 $page = $_GET['page'] ?? (isset($_GET['table']) ? 'tables' : 'events');
 if (!in_array($page, array_merge($STAFF_PAGES, $ADMIN_PAGES), true)) $page = 'events';
 if (!in_array($page, $allowedPages, true)) {
-    flash('err', 'Manager access required for that page.');
     go('index.php');
 }
+// Staff pages need some read access. Without it, show a notice instead of a broken page.
+$navPage = $page;
+$blockedFor = [];
+if (!isManager() && in_array($page, $STAFF_PAGES, true) && !pageCanRead($page)) {
+    // go to a page they can open; if there is none, show an empty page
+    foreach ($STAFF_PAGES as $alt) {
+        if ($alt !== $page && pageCanRead($alt)) go('index.php?page=' . $alt);
+    }
+    $page = 'blocked';
+}
+$evWrite  = pageCanWrite('events');
+$memWrite = pageCanWrite('members');
+$rwWrite  = pageCanWrite('rewards');
+$tkOk     = canRead('event_tickets');
+$mbOk     = canRead('concert') && canRead('venue') && canRead('ticket');
 
 /* ============================================================
    EVENTS HELPERS
@@ -281,7 +526,7 @@ function evFilterQs($state, $artist) {
 // If the database was made from the older .sql file we fall back to MAX+1.
 function colIsAuto($conn, $table, $col) {
     $st = $conn->prepare("SELECT EXTRA FROM information_schema.COLUMNS
-                          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?");
+                          WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER(?) AND LOWER(COLUMN_NAME) = LOWER(?)");
     $st->bind_param("ss", $table, $col);
     $st->execute();
     $r = $st->get_result()->fetch_assoc();
@@ -312,6 +557,7 @@ function resolveArtists($conn, array $tokens) {
         } elseif (strpos($tok, 'new:') === 0) {
             $name = cut100(trim(substr($tok, 4)));
             if ($name === '') continue;
+            if (!canWrite('Performer')) continue;   // staff without write access can only pick existing artists
             $st = $conn->prepare("SELECT performer_id FROM Performer WHERE LOWER(performer_name) = LOWER(?)");
             $st->bind_param("s", $name);
             $st->execute();
@@ -333,81 +579,31 @@ function resolveArtists($conn, array $tokens) {
 /* ============================================================
    POST ACTIONS (redirect after post, messages via flash)
    ============================================================ */
-$adhoc = null; $adhocSql = ''; $adhocDesc = '';
+
+// Data types the add-column form offers: type => kind (used to check the size and default value)
+$COL_TYPES = ['INT' => 'int', 'BIGINT' => 'int', 'DECIMAL' => 'dec', 'DOUBLE' => 'dec', 'CHAR' => 'chr', 'VARCHAR' => 'chr',
+              'TEXT' => 'txt', 'DATE' => 'date', 'TIME' => 'time', 'DATETIME' => 'dt', 'TIMESTAMP' => 'dt', 'BOOLEAN' => 'bool'];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $do = $_POST['do'] ?? '';
 
     // Server-side permission gate (hiding buttons is not enough)
-    $managerOnly = ['query_run', 'query_save', 'query_delete', 'view_save', 'view_drop',
-                    'trigger_save', 'trigger_drop', 'table_create', 'table_drop', 'rec_delete',
-                    'tier_save', 'tier_delete'];
+    $managerOnly = ['trigger_save', 'trigger_drop', 'table_create', 'table_drop',
+                    'rec_create', 'rec_update', 'rec_delete',
+                    'col_add', 'col_drop', 'table_sql',
+                    'perm_save', 'perm_reset'];
     $deny = false;
     if (in_array($do, $managerOnly, true) && !isManager()) $deny = true;
-    if (in_array($do, ['rec_create', 'rec_update'], true) && !canWrite($_POST['table'] ?? '')) $deny = true;
-    if ($deny) {
-        flash('err', 'Permission denied: manager access required.');
-        go('index.php');
-    }
+    if (in_array($do, ['ev_save', 'ev_delete'], true) && !$evWrite) $deny = true;
+    if (in_array($do, ['mem_save', 'mem_delete'], true) && !$memWrite) $deny = true;
+    if (in_array($do, ['tier_save', 'tier_delete'], true) && !$rwWrite) $deny = true;
+    if (in_array($do, ['ent_save', 'ent_delete'], true) && !pageCanWrite($_POST['ent'] ?? '')) $deny = true;
+    if ($deny) go('index.php');   // no message: staff simply don't get those options
 
-    if ($do === 'query_run') {
-        // run without saving, rendered directly
-        $adhocSql = trim($_POST['sql_text'] ?? '');
-        $adhoc = runSql($conn, $adhocSql);
-        $page = 'queries';
-    } else {
+    {
         $back = 'index.php';
         try {
             switch ($do) {
-
-                /* ---- saved queries ---- */
-                case 'query_save':
-                    $back = 'index.php?page=queries';
-                    $id = (int)($_POST['query_id'] ?? 0);
-                    $label = trim($_POST['label'] ?? '');
-                    $desc = trim($_POST['description'] ?? '');
-                    $sqlt = trim($_POST['sql_text'] ?? '');
-                    if ($label === '' || $sqlt === '') { flash('err', 'Name and SQL are required.'); break; }
-                    if ($id) {
-                        $st = $conn->prepare("UPDATE Saved_Query SET label = ?, description = ?, sql_text = ? WHERE query_id = ?");
-                        $st->bind_param("sssi", $label, $desc, $sqlt, $id);
-                    } else {
-                        $st = $conn->prepare("INSERT INTO Saved_Query (label, description, sql_text) VALUES (?, ?, ?)");
-                        $st->bind_param("sss", $label, $desc, $sqlt);
-                    }
-                    $st->execute();
-                    flash('ok', 'Query saved.');
-                    break;
-
-                case 'query_delete':
-                    $back = 'index.php?page=queries';
-                    $id = (int)($_POST['query_id'] ?? 0);
-                    $st = $conn->prepare("DELETE FROM Saved_Query WHERE query_id = ?");
-                    $st->bind_param("i", $id);
-                    $st->execute();
-                    flash('ok', 'Query deleted.');
-                    break;
-
-                /* ---- views ---- */
-                case 'view_save':
-                    $back = 'index.php?page=views';
-                    $name = ident($_POST['name'] ?? '');
-                    $sqlv = rtrim(trim($_POST['sql'] ?? ''), "; \t\r\n");
-                    $editing = !empty($_POST['orig']);
-                    if (!$name) { flash('err', 'View name must be letters, numbers and underscores.'); break; }
-                    if (!preg_match('/^\s*(select|with|\()/i', $sqlv)) { flash('err', 'A view must be defined by a SELECT statement.'); break; }
-                    $conn->query(($editing ? "CREATE OR REPLACE VIEW" : "CREATE VIEW") . " `$name` AS $sqlv");
-                    flash('ok', "View `$name` " . ($editing ? 'updated.' : 'created.'));
-                    break;
-
-                case 'view_drop':
-                    $back = 'index.php?page=views';
-                    $name = ident($_POST['name'] ?? '');
-                    if ($name && in_array(strtolower($name), array_map('strtolower', listViews($conn)))) {
-                        $conn->query("DROP VIEW `$name`");
-                        flash('ok', "View `$name` dropped.");
-                    } else flash('err', 'Unknown view.');
-                    break;
 
                 /* ---- triggers ---- */
                 case 'trigger_save':
@@ -504,6 +700,221 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $st->bind_param($types, ...$vals);
                         $st->execute();
                         flash('ok', "Record deleted from $t.");
+                    }
+                    break;
+
+                /* ---- employees / venues / artists (manager) ---- */
+                case 'ent_save':
+                case 'ent_delete':
+                    $ek = $_POST['ent'] ?? '';
+                    if (!isset($ENT[$ek])) { flash('err', 'Unknown page.'); break; }
+                    $E = $ENT[$ek];
+                    $back = 'index.php?page=' . $ek . entQs(trim($_POST['f_q'] ?? ''), trim($_POST['f_f'] ?? ''));
+                    $id = (int)($_POST['id'] ?? 0);
+                    $T = bq($E['table']); $PK = bq($E['pk']);
+                    $Lab = ucfirst($E['label']);
+
+                    if ($do === 'ent_delete') {
+                        foreach ($E['refs'] as $ref) {
+                            $st = $rootConn->prepare('SELECT COUNT(*) AS c FROM ' . bq($ref[0]) . ' WHERE ' . bq($ref[1]) . ' = ?');
+                            $st->bind_param('i', $id); $st->execute();
+                            $n = (int)$st->get_result()->fetch_assoc()['c'];
+                            if ($n > 0) { flash('err', "$Lab #$id can't be removed: $n {$ref[2]} still use it."); break 2; }
+                        }
+                        $st = $conn->prepare("DELETE FROM $T WHERE $PK = ?");
+                        $st->bind_param('i', $id); $st->execute();
+                        flash('ok', "$Lab #$id removed.");
+                        break;
+                    }
+
+                    $vals = [];
+                    foreach ($E['fields'] as $f) {
+                        $raw = trim($_POST[$f['name']] ?? '');
+                        if ($raw === '') {
+                            if ($f['req']) { flash('err', 'Please fill in: ' . $f['label'] . '.'); break 2; }
+                            $vals[$f['name']] = null; continue;
+                        }
+                        if ($f['type'] === 'text') {
+                            $len = function_exists('mb_strlen') ? mb_strlen($raw) : strlen($raw);
+                            if ($len > $f['max']) { flash('err', $f['label'] . ' is too long (' . $f['max'] . ' characters max).'); break 2; }
+                        } elseif ($f['type'] === 'int' || $f['type'] === 'fk') {
+                            if (!ctype_digit($raw) || strlen($raw) > 9) { flash('err', $f['label'] . ' must be a whole number.'); break 2; }
+                            if ($f['type'] === 'fk') {
+                                $st = $conn->prepare('SELECT 1 FROM Venue WHERE venue_id = ?');
+                                $iv = (int)$raw; $st->bind_param('i', $iv); $st->execute();
+                                if (!$st->get_result()->fetch_assoc()) { flash('err', 'Please choose a venue.'); break 2; }
+                            }
+                        } elseif ($f['type'] === 'dec') {
+                            if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/', $raw)) { flash('err', $f['label'] . ' must be an amount like 250 or 250.50.'); break 2; }
+                        }
+                        $vals[$f['name']] = $raw;
+                    }
+                    $types = str_repeat('s', count($vals));
+                    if ($id > 0) {
+                        $st = $conn->prepare("SELECT 1 FROM $T WHERE $PK = ?");
+                        $st->bind_param('i', $id); $st->execute();
+                        if (!$st->get_result()->fetch_assoc()) { flash('err', "$Lab #$id no longer exists."); break; }
+                        $set = implode(', ', array_map(function ($k) { return bq($k) . ' = ?'; }, array_keys($vals)));
+                        $st = $conn->prepare("UPDATE $T SET $set WHERE $PK = ?");
+                        $args = array_values($vals); $args[] = $id;
+                        $st->bind_param($types . 'i', ...$args);
+                        $st->execute();
+                        flash('ok', "$Lab #$id updated.");
+                    } else {
+                        $names = array_map('bq', array_keys($vals));
+                        $args = array_values($vals);
+                        if (colIsAuto($conn, $E['table'], $E['pk'])) {
+                            $newId = null;
+                        } else {
+                            $newId = nextId($conn, $E['table'], $E['pk'], 0);
+                            array_unshift($names, $PK); array_unshift($args, $newId); $types = 's' . $types;
+                        }
+                        $st = $conn->prepare("INSERT INTO $T (" . implode(', ', $names) . ') VALUES (' . implode(', ', array_fill(0, count($names), '?')) . ')');
+                        $st->bind_param($types, ...$args);
+                        $st->execute();
+                        flash('ok', "$Lab added" . ($newId ? " as #$newId." : " as #{$conn->insert_id}."));
+                    }
+                    break;
+
+                /* ---- table structure (manager) ---- */
+                case 'col_add':
+                case 'col_drop':
+                case 'table_sql':
+                    $t = $_POST['table'] ?? '';
+                    if (!in_array($t, $tables, true)) { flash('err', 'Unknown table.'); break; }
+                    $back = 'index.php?page=tables&table=' . urlencode($t) . '#struct';
+                    [$tcols] = getCols($conn, $t);
+
+                    if ($do === 'col_add') {
+                        $name = ident($_POST['col_name'] ?? '');
+                        if ($name === null) { flash('err', 'Column name: use letters, numbers and underscores only, and don\'t start with a number.'); break; }
+                        foreach ($tcols as $c) if (strcasecmp($c['Field'], $name) === 0) { flash('err', "Column `$name` already exists in $t."); break 2; }
+                        $type = strtoupper(trim($_POST['col_type'] ?? ''));
+                        if (!isset($COL_TYPES[$type])) { flash('err', 'Please pick a data type.'); break; }
+                        $kind = $COL_TYPES[$type];
+                        $size = trim($_POST['col_size'] ?? '');
+                        $typeSql = $type;
+                        if ($type === 'DECIMAL') {
+                            if ($size === '') $size = '10,2';
+                            if (!preg_match('/^(\d{1,2})(?:\s*,\s*(\d{1,2}))?$/', $size, $m) || (int)$m[1] < 1 || (int)$m[1] > 65 || (int)($m[2] ?? 0) > (int)$m[1]) {
+                                flash('err', 'DECIMAL size must look like 10,2 (total digits, digits after the point). The decimals can\'t be more than the total.'); break;
+                            }
+                            $typeSql = 'DECIMAL(' . (int)$m[1] . ',' . (int)($m[2] ?? 0) . ')';
+                        } elseif ($type === 'CHAR' || $type === 'VARCHAR') {
+                            if ($size === '') $size = $type === 'CHAR' ? '1' : '255';
+                            $max = $type === 'CHAR' ? 255 : 16000;
+                            if (!ctype_digit($size) || (int)$size < 1 || (int)$size > $max) { flash('err', "$type size must be a whole number from 1 to $max."); break; }
+                            $typeSql = $type . '(' . (int)$size . ')';
+                        } elseif ($size !== '') {
+                            flash('err', "$type doesn't take a size. Leave the size box empty."); break;
+                        }
+                        $nullable = isset($_POST['col_null']);
+                        $defRaw = trim($_POST['col_default'] ?? '');
+                        $defSql = ''; $bad = '';
+                        if ($defRaw === '' || strcasecmp($defRaw, 'NULL') === 0) {
+                            if ($nullable) $defSql = ' DEFAULT NULL';
+                        } elseif ($kind === 'int') {
+                            if (preg_match('/^-?\d{1,18}$/', $defRaw)) $defSql = " DEFAULT $defRaw"; else $bad = 'whole number';
+                        } elseif ($kind === 'dec') {
+                            if (preg_match('/^-?\d+(\.\d+)?$/', $defRaw)) $defSql = " DEFAULT $defRaw"; else $bad = 'number';
+                        } elseif ($kind === 'chr') {
+                            $len = function_exists('mb_strlen') ? mb_strlen($defRaw) : strlen($defRaw);
+                            if ($len > (int)$size) $bad = "text of at most $size characters";
+                            else $defSql = " DEFAULT '" . $conn->real_escape_string($defRaw) . "'";
+                        } elseif ($kind === 'txt') {
+                            flash('err', 'TEXT columns can\'t have a default value. Leave the default empty (NULL).'); break;
+                        } elseif ($kind === 'date') {
+                            $d = DateTime::createFromFormat('Y-m-d', $defRaw);
+                            if ($d && $d->format('Y-m-d') === $defRaw) $defSql = " DEFAULT '$defRaw'"; else $bad = 'date like 2026-12-31';
+                        } elseif ($kind === 'time') {
+                            if (preg_match('/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/', $defRaw)) $defSql = " DEFAULT '$defRaw'"; else $bad = 'time like 20:30:00';
+                        } elseif ($kind === 'dt') {
+                            $d = DateTime::createFromFormat('Y-m-d H:i:s', $defRaw);
+                            if (strcasecmp($defRaw, 'CURRENT_TIMESTAMP') === 0) $defSql = ' DEFAULT CURRENT_TIMESTAMP';
+                            elseif ($d && $d->format('Y-m-d H:i:s') === $defRaw) $defSql = " DEFAULT '$defRaw'";
+                            else $bad = 'date and time like 2026-12-31 20:30:00 (or CURRENT_TIMESTAMP)';
+                        } elseif ($kind === 'bool') {
+                            $b = strtolower($defRaw);
+                            if (in_array($b, ['0', 'false'], true)) $defSql = ' DEFAULT 0';
+                            elseif (in_array($b, ['1', 'true'], true)) $defSql = ' DEFAULT 1';
+                            else $bad = '0 or 1';
+                        }
+                        if ($bad !== '') { flash('err', "Default value for $type must be a $bad (or empty for NULL)."); break; }
+                        $sql = 'ALTER TABLE ' . bq($t) . ' ADD COLUMN ' . bq($name) . ' ' . $typeSql . ($nullable ? ' NULL' : ' NOT NULL') . $defSql;
+                        $conn->query($sql);
+                        refreshStaffColumns($conn, $STAFF_DB['user'], $t);
+                        flash('ok', "Column added. SQL run: $sql");
+
+                    } elseif ($do === 'col_drop') {
+                        $col = trim($_POST['col_name'] ?? '');
+                        $found = null;
+                        foreach ($tcols as $c) if (strcasecmp($c['Field'], $col) === 0) $found = $c['Field'];
+                        if ($found === null) { flash('err', 'That column doesn\'t exist.'); break; }
+                        $why = columnLockReason($conn, $t, $found);
+                        if ($why !== '') { flash('err', 'Can\'t remove ' . bq($found) . ': ' . $why); break; }
+                        if (count($tcols) <= 1) { flash('err', 'A table needs at least one column.'); break; }
+                        $sql = 'ALTER TABLE ' . bq($t) . ' DROP COLUMN ' . bq($found);
+                        $conn->query($sql);
+                        refreshStaffColumns($conn, $STAFF_DB['user'], $t);
+                        flash('ok', "Column removed. SQL run: $sql");
+
+                    } else {
+                        $sql = rtrim(trim($_POST['alter_sql'] ?? ''), "; \t\r\n");
+                        $draftKey = strtolower($t);
+                        $msg = checkAlterSql($conn, $t, $sql);
+                        if ($msg !== '') {
+                            $_SESSION['sql_draft'][$draftKey] = $sql;
+                            flash('err', $msg);
+                            break;
+                        }
+                        try {
+                            $conn->query($sql);
+                            unset($_SESSION['sql_draft'][$draftKey]);
+                            refreshStaffColumns($conn, $STAFF_DB['user'], $t);
+                            flash('ok', 'Table changed. SQL run: ' . $sql);
+                        } catch (mysqli_sql_exception $e) {
+                            $_SESSION['sql_draft'][$draftKey] = $sql;
+                            flash('err', $e->getMessage());
+                        }
+                    }
+                    break;
+
+                /* ---- staff permissions (manager) ---- */
+                case 'perm_save':
+                case 'perm_reset':
+                    $back = 'index.php?page=permissions';
+                    $levels = []; $isView = [];
+                    $posted = (isset($_POST['access']) && is_array($_POST['access'])) ? $_POST['access'] : [];
+                    foreach (listRelations($conn) as $rel) {
+                        $n = $rel['name']; $k = strtolower($n);
+                        $isView[$n] = $rel['type'] === 'view';
+                        if ($do === 'perm_reset') $lvl = $DEFAULT_ACCESS[$k] ?? 'none';
+                        else {
+                            $lvl = is_string($posted[$n] ?? null) ? $posted[$n] : 'none';
+                            if (!in_array($lvl, ['none', 'read', 'write'], true)) $lvl = 'none';
+                        }
+                        if ($isView[$n] && $lvl === 'write') $lvl = 'read';   // views are read-only
+                        $levels[$n] = $lvl;
+                    }
+                    $newPages = [];
+                    $postedPg = (isset($_POST['pages']) && is_array($_POST['pages'])) ? $_POST['pages'] : [];
+                    foreach ($STAFF_PAGES as $pg) {
+                        if ($do === 'perm_reset') $newPages[$pg] = $DEFAULT_PAGES[$pg];
+                        else {
+                            $lv = is_string($postedPg[$pg] ?? null) ? $postedPg[$pg] : 'none';
+                            $newPages[$pg] = in_array($lv, ['none', 'read', 'write'], true) ? $lv : 'none';
+                        }
+                    }
+                    applyStaffAccess($conn, $STAFF_DB['user'], $levels, $isView);
+                    savePageLevels($conn, $newPages);
+                    flash('ok', $do === 'perm_reset' ? 'Staff permissions reset to the recommended defaults.' : 'Staff permissions saved.');
+                    $lowLv = [];
+                    foreach ($levels as $n => $lv) $lowLv[strtolower($n)] = $lv;
+                    foreach ($newPages as $pg => $lv) {
+                        if ($lv === 'none') continue;
+                        $miss = [];
+                        foreach ($PAGE_NEEDS[$pg] as $r) if (($lowLv[$r] ?? 'none') === 'none') $miss[] = displayName($r);
+                        if ($miss) flash('err', 'Heads up: staff won\'t see the ' . ucfirst($pg) . ' page until they can read ' . implode(', ', $miss) . ' (Tables & views section).');
                     }
                     break;
 
@@ -725,7 +1136,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $old = $st->get_result()->fetch_assoc();
                     if (!$old) { flash('err', 'That tier no longer exists.'); break; }
                     if ((int)$old['threshold'] === 0) { flash('err', 'The base tier (0 tickets) can\'t be removed: new members need it.'); break; }
-                    $st = $conn->prepare("SELECT COUNT(*) AS c FROM Customer WHERE tier_id = ?");
+                    $st = $rootConn->prepare("SELECT COUNT(*) AS c FROM Customer WHERE tier_id = ?");
                     $st->bind_param("i", $id); $st->execute();
                     $nm = (int)$st->get_result()->fetch_assoc()['c'];
                     if ($nm > 0) {
@@ -823,45 +1234,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 /* ============================================================
    RENDER HELPERS
    ============================================================ */
-function resultWin($title, $desc, $sql, $o) {
-    echo '<div class="win" id="results"><h2>' . h($title) . '</h2><div class="body">';
-    if ($desc) echo '<p class="desc">' . h($desc) . '</p>';
-    if ($o['err']) echo '<div class="msg err">' . h($o['err']) . '</div>';
-    elseif ($o['note']) echo '<div class="msg ok">' . h($o['note']) . '</div>';
-    elseif ($o['h']) {
-        echo '<div class="sunken"><table class="grid"><tr>';
-        foreach ($o['h'] as $hd) echo '<th>' . h($hd) . '</th>';
-        echo '</tr>';
-        foreach ($o['r'] as $r) {
-            echo '<tr>';
-            foreach ($o['h'] as $hd) echo '<td>' . cell($r[$hd]) . '</td>';
-            echo '</tr>';
-        }
-        if (!$o['r']) echo '<tr><td colspan="' . count($o['h']) . '">No rows.</td></tr>';
-        echo '</table></div>';
-    }
-    echo '<details><summary>show SQL</summary><pre>' . h($sql) . '</pre></details></div></div>';
-}
-
-function queryList($conn, $ctx, $crud, $tbl) {
-    $r = $conn->query("SELECT * FROM Saved_Query ORDER BY query_id");
-    echo '<div class="sunken"><table class="grid"><tr><th>#</th><th>Name</th><th>Description</th><th>Actions</th></tr>';
-    while ($q = $r->fetch_assoc()) {
-        $id = (int)$q['query_id'];
-        $extra = $tbl ? '&table=' . urlencode($tbl) : '';
-        echo '<tr><td>' . $id . '</td><td>' . h($q['label']) . '</td><td class="wrap">' . h($q['description']) . '</td><td class="act">';
-        echo '<a class="btn" href="index.php?page=' . $ctx . '&run=' . $id . $extra . '#results">Run</a> ';
-        if ($crud && isManager()) {
-            echo '<a class="btn" href="index.php?page=queries&edit=' . $id . '#form">Edit</a> ';
-            echo '<form method="post" action="index.php" onsubmit="return confirm(\'Delete this query?\');">'
-               . '<input type="hidden" name="do" value="query_delete"><input type="hidden" name="query_id" value="' . $id . '">'
-               . '<button class="btn danger">Delete</button></form>';
-        }
-        echo '</td></tr>';
-    }
-    echo '</table></div>';
-}
-
 function recordsPanel($conn, $t, $ret) {
     [$cols, $pks] = getCols($conn, $t);
     $base = "index.php?page=$ret&table=" . urlencode($t);
@@ -948,9 +1320,8 @@ function recordsPanel($conn, $t, $ret) {
 
 $flashes = $_SESSION['flash'] ?? [];
 unset($_SESSION['flash']);
-$runId = (int)($_GET['run'] ?? 0);
-$navMain  = ['events' => 'Events', 'members' => 'Members'];
-$navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables', 'queries' => 'Queries', 'views' => 'Views', 'triggers' => 'Triggers'];
+$navMain  = ['events' => 'Events', 'members' => 'Members', 'rewards' => 'Rewards', 'employees' => 'Employees', 'venues' => 'Venues', 'artists' => 'Artists'];
+$navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'permissions' => 'Permissions', 'triggers' => 'Triggers'];
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -1020,13 +1391,13 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
     <div class="win side">
         <h2>ConcertDB.exe</h2>
         <div class="body" style="padding:4px;">
-            <?php foreach ($navMain as $k => $label): ?>
-                <a href="index.php?page=<?= $k ?>" class="<?= $page === $k ? 'on' : '' ?>">&gt; <?= $label ?></a>
+            <?php foreach ($navMain as $k => $label): if (!pageCanRead($k)) continue; ?>
+                <a href="index.php?page=<?= $k ?>" class="<?= $navPage === $k ? 'on' : '' ?>">&gt; <?= $label ?></a>
             <?php endforeach; ?>
             <?php if (isManager()): ?>
                 <div class="navhead">Admin tools</div>
                 <?php foreach ($navAdmin as $k => $label): ?>
-                    <a href="index.php?page=<?= $k ?>" class="<?= $page === $k ? 'on' : '' ?>">&gt; <?= $label ?></a>
+                    <a href="index.php?page=<?= $k ?>" class="<?= $navPage === $k ? 'on' : '' ?>">&gt; <?= $label ?></a>
                 <?php endforeach; ?>
             <?php endif; ?>
         </div>
@@ -1098,7 +1469,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
     // add / edit form values
     $ev = ['concert_id' => 0, 'concert_date' => '', 'start_time' => '20:00', 'venue_id' => 0, 'artists' => []];
     $editing = false;
-    $editId = (int)($_GET['edit'] ?? 0);
+    $editId = $evWrite ? (int)($_GET['edit'] ?? 0) : 0;
     if ($editId > 0) {
         $st = $conn->prepare("SELECT concert_id, concert_date, start_time, venue_id FROM Concert WHERE concert_id = ?");
         $st->bind_param("i", $editId); $st->execute();
@@ -1131,7 +1502,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
 
     // "View tickets" page for one event
     $tkEvent = null; $tkErr = '';
-    $tkId = (int)($_GET['tickets'] ?? 0);
+    $tkId = $tkOk ? (int)($_GET['tickets'] ?? 0) : 0;
     if ($tkId > 0) {
         $st = $conn->prepare("SELECT c.concert_id, c.concert_date, c.start_time, v.venue_name, v.city, v.state
                               FROM Concert c JOIN Venue v ON v.venue_id = c.venue_id WHERE c.concert_id = ?");
@@ -1309,7 +1680,8 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
                     <td><?= (int)$e['sold'] ?> / <?= (int)$e['listed'] ?></td>
                     <td><span class="badge <?= $status[0] ?>"><?= $status[1] ?></span></td>
                     <td class="act">
-                        <a class="btn" href="index.php?page=events&tickets=<?= (int)$e['concert_id'] ?><?= h($fq) ?>">View tickets</a>
+                        <?php if ($tkOk): ?><a class="btn" href="index.php?page=events&tickets=<?= (int)$e['concert_id'] ?><?= h($fq) ?>">View tickets</a><?php endif; ?>
+                        <?php if ($evWrite): ?>
                         <a class="btn" href="index.php?page=events&edit=<?= (int)$e['concert_id'] ?><?= h($fq) ?>#form">Edit</a>
                         <form method="post" action="index.php" onsubmit="return confirm('Remove event #<?= (int)$e['concert_id'] ?>, its artist lineup and its unsold tickets?');">
                             <input type="hidden" name="do" value="ev_delete">
@@ -1318,6 +1690,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
                             <input type="hidden" name="f_artist" value="<?= $evArtist ?>">
                             <button class="btn danger">Remove</button>
                         </form>
+                        <?php endif; ?>
                     </td>
                 </tr>
             <?php endforeach; ?>
@@ -1325,6 +1698,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
         </table></div>
     </div></div>
 
+    <?php if ($evWrite): ?>
     <div class="win" id="form"><h2><?= $editing ? 'Edit Event #' . (int)$ev['concert_id'] : 'Add Event' ?></h2><div class="body">
         <details <?= $editing ? 'open' : '' ?>>
             <summary class="bigbtn"><?= $editing ? 'Editing event #' . (int)$ev['concert_id'] : '+ Add new event' ?></summary>
@@ -1396,6 +1770,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
 
     <script>
     (function () {
+        var canNew = <?= canWrite('Performer') ? 'true' : 'false' ?>;
         var perf = <?= json_encode($perfMap, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
         var initial = <?= json_encode($ev['artists'], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
         var chips = document.getElementById('chips');
@@ -1421,7 +1796,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
             if (!v) return;
             var hit = perf[v.toLowerCase()];
             if (hit) addChip(String(hit.id), hit.name, 'id' + hit.id, false);
-            else addChip('new:' + v, v + ' (new)', 'new' + v.toLowerCase(), true);
+            else if (canNew) addChip('new:' + v, v + ' (new)', 'new' + v.toLowerCase(), true);
             input.value = '';
             input.focus();
         }
@@ -1432,6 +1807,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
         initial.forEach(function (a) { addChip(String(a.id), a.name, 'id' + a.id, false); });
     })();
     </script>
+    <?php endif; /* $evWrite */ ?>
 <?php endif; /* end events list vs. ticket view */ ?>
 
 <?php /* ===================== MEMBERS ===================== */ elseif ($page === 'members'):
@@ -1444,7 +1820,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
 
     // ---- one member's bookings page ----
     $mbMember = null;
-    $mbId = (int)($_GET['bookings'] ?? 0);
+    $mbId = $mbOk ? (int)($_GET['bookings'] ?? 0) : 0;
     if ($mbId > 0) {
         $st = $conn->prepare("SELECT c.customer_id, c.name, c.age, c.sex, c.contact_number, rt.tier_name
                               FROM Customer c JOIN Reward_Tier rt ON rt.tier_id = c.tier_id WHERE c.customer_id = ?");
@@ -1502,7 +1878,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
     // ---- add / edit form values ----
     $mem = ['customer_id' => 0, 'name' => '', 'age' => '', 'sex' => '', 'contact_number' => '', 'tier_id' => $baseTierId];
     $mEditing = false;
-    $mEditId = (int)($_GET['edit'] ?? 0);
+    $mEditId = $memWrite ? (int)($_GET['edit'] ?? 0) : 0;
     if ($mEditId > 0) {
         $st = $conn->prepare("SELECT customer_id, name, age, sex, contact_number, tier_id FROM Customer WHERE customer_id = ?");
         $st->bind_param("i", $mEditId); $st->execute();
@@ -1603,7 +1979,8 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
                     <td><?= h($nextTxt) ?></td>
                     <td><?= (int)$m['bookings'] ?></td>
                     <td class="act">
-                        <a class="btn" href="index.php?page=members&bookings=<?= (int)$m['customer_id'] ?><?= h($mfq) ?>">View bookings</a>
+                        <?php if ($mbOk): ?><a class="btn" href="index.php?page=members&bookings=<?= (int)$m['customer_id'] ?><?= h($mfq) ?>">View bookings</a><?php endif; ?>
+                        <?php if ($memWrite): ?>
                         <a class="btn" href="index.php?page=members&edit=<?= (int)$m['customer_id'] ?><?= h($mfq) ?>#form">Edit</a>
                         <form method="post" action="index.php" onsubmit="return confirm('Remove member #<?= (int)$m['customer_id'] ?> (<?= h(addslashes($m['name'])) ?>)?');">
                             <input type="hidden" name="do" value="mem_delete">
@@ -1612,6 +1989,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
                             <input type="hidden" name="f_tier" value="<?= $mTier ?>">
                             <button class="btn danger">Remove</button>
                         </form>
+                        <?php endif; ?>
                     </td>
                 </tr>
             <?php endforeach; ?>
@@ -1619,6 +1997,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
         </table></div>
     </div></div>
 
+    <?php if ($memWrite): ?>
     <div class="win" id="form"><h2><?= $mEditing ? 'Edit Member #' . (int)$mem['customer_id'] : 'Add Member' ?></h2><div class="body">
         <details <?= $mEditing ? 'open' : '' ?>>
             <summary class="bigbtn"><?= $mEditing ? 'Editing member #' . (int)$mem['customer_id'] : '+ Add new member' ?></summary>
@@ -1671,23 +2050,24 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
             </form>
         </details>
     </div></div>
+    <?php endif; /* $memWrite */ ?>
 <?php endif; /* end members list vs. bookings page */ ?>
 
 <?php /* ===================== REWARDS (admin) ===================== */ elseif ($page === 'rewards'):
-    $tiers = $conn->query("SELECT rt.tier_id, rt.tier_name, rt.threshold, rt.perk, COUNT(c.customer_id) AS members
-                           FROM Reward_Tier rt LEFT JOIN Customer c ON c.tier_id = rt.tier_id
-                           GROUP BY rt.tier_id, rt.tier_name, rt.threshold, rt.perk
-                           ORDER BY rt.threshold")->fetch_all(MYSQLI_ASSOC);
+    $tiers = $conn->query("SELECT tier_id, tier_name, threshold, perk FROM Reward_Tier ORDER BY threshold")->fetch_all(MYSQLI_ASSOC);
+    $memCnt = [];
+    foreach ($rootConn->query("SELECT tier_id, COUNT(*) AS c FROM Customer GROUP BY tier_id")->fetch_all(MYSQLI_ASSOC) as $x) $memCnt[$x['tier_id']] = (int)$x['c'];
+    foreach ($tiers as $i => $r) $tiers[$i]['members'] = $memCnt[$r['tier_id']] ?? 0;
     $tEditing = false;
     $tf = ['tier_id' => 0, 'tier_name' => '', 'threshold' => '', 'perk' => ''];
-    $tEditId = (int)($_GET['edit'] ?? 0);
+    $tEditId = $rwWrite ? (int)($_GET['edit'] ?? 0) : 0;
     if ($tEditId > 0) foreach ($tiers as $r) if ((int)$r['tier_id'] === $tEditId) { $tEditing = true; $tf = $r; }
     $tBase = $tEditing && (string)$tf['threshold'] === '0';
 ?>
     <div class="win"><h2>Reward Tiers :: <?= count($tiers) ?></h2><div class="body">
         <p class="desc">Members move up to the highest tier whose minimum they've reached as they buy tickets.</p>
         <div class="sunken"><table class="grid">
-            <tr><th>#</th><th>Name</th><th>Minimum tickets</th><th>Benefits</th><th>Members</th><th>Actions</th></tr>
+            <tr><th>#</th><th>Name</th><th>Minimum tickets</th><th>Benefits</th><th>Members</th><?php if ($rwWrite): ?><th>Actions</th><?php endif; ?></tr>
             <?php foreach ($tiers as $r): $isBase = (int)$r['threshold'] === 0; ?>
                 <tr>
                     <td><?= (int)$r['tier_id'] ?></td>
@@ -1695,7 +2075,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
                     <td><?= (int)$r['threshold'] ?></td>
                     <td class="wrap"><?= cell($r['perk']) ?></td>
                     <td><?= (int)$r['members'] ?></td>
-                    <td class="act">
+                    <?php if ($rwWrite): ?><td class="act">
                         <a class="btn" href="index.php?page=rewards&edit=<?= (int)$r['tier_id'] ?>#form">Edit</a>
                         <?php if (!$isBase): ?>
                         <form method="post" action="index.php" onsubmit="return confirm('Remove the tier &quot;<?= h(addslashes($r['tier_name'])) ?>&quot;?');">
@@ -1704,13 +2084,14 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
                             <button class="btn danger">Remove</button>
                         </form>
                         <?php endif; ?>
-                    </td>
+                    </td><?php endif; ?>
                 </tr>
             <?php endforeach; ?>
             <?php if (!$tiers): ?><tr><td colspan="6">No tiers yet.</td></tr><?php endif; ?>
         </table></div>
     </div></div>
 
+    <?php if ($rwWrite): ?>
     <div class="win" id="form"><h2><?= $tEditing ? 'Edit Tier #' . (int)$tf['tier_id'] : 'Add Tier' ?></h2><div class="body">
         <details <?= $tEditing ? 'open' : '' ?>>
             <summary class="bigbtn"><?= $tEditing ? 'Editing tier #' . (int)$tf['tier_id'] : '+ Add new tier' ?></summary>
@@ -1736,6 +2117,8 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
         </details>
     </div></div>
 
+    <?php endif; ?>
+
     <div class="win"><h2>Good to know</h2><div class="body">
         <p class="desc">
             Every tier needs its own minimum, and one tier must stay at 0 tickets (new members start there).
@@ -1748,33 +2131,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
 <?php /* ===================== OVERVIEW (admin) ===================== */ elseif ($page === 'home'):
     $sel = $_GET['table'] ?? '';
     if (!in_array($sel, $tables, true)) $sel = in_array('Concert', $tables) ? 'Concert' : ($tables[0] ?? '');
-    $views = listViews($conn);
-    $viewName = $_GET['view'] ?? '';
 ?>
-    <div class="win"><h2>Saved Queries</h2><div class="body">
-        <?php queryList($conn, 'home', false, $sel); ?>
-    </div></div>
-    <?php
-    if ($runId && ($q = getSavedQuery($conn, $runId))) {
-        resultWin($q['label'], $q['description'], $q['sql_text'], runSql($conn, $q['sql_text']));
-    }
-    ?>
-
-    <div class="win"><h2>Saved Views</h2><div class="body">
-        <div class="sunken"><table class="grid">
-            <tr><th>View</th><th>Actions</th></tr>
-            <?php foreach ($views as $v): ?>
-                <tr><td><?= h($v) ?></td><td class="act"><a class="btn" href="index.php?page=home&view=<?= urlencode($v) ?>&table=<?= urlencode($sel) ?>#results">Open</a></td></tr>
-            <?php endforeach; ?>
-            <?php if (!$views): ?><tr><td colspan="2">No views.</td></tr><?php endif; ?>
-        </table></div>
-    </div></div>
-    <?php
-    if ($viewName && in_array(strtolower($viewName), array_map('strtolower', $views)) && ident($viewName)) {
-        resultWin("View: $viewName", "Current contents of the view.", "SELECT * FROM `$viewName`;", runSql($conn, "SELECT * FROM `$viewName`"));
-    }
-    ?>
-
     <div class="win"><h2>Tables</h2><div class="body">
         <form method="get" action="index.php" class="row">
             <input type="hidden" name="page" value="home">
@@ -1800,7 +2157,7 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
                 <tr<?= $t === $sel ? ' style="background:#ffffa0"' : '' ?>>
                     <td><?= h($t) ?></td><td><?= $nc ?></td><td><?= $n ?></td>
                     <td class="act">
-                        <a class="btn" href="index.php?page=tables&table=<?= urlencode($t) ?>#rec">Open</a>
+                        <a class="btn" href="index.php?page=tables&table=<?= urlencode($t) ?>#struct">Open</a>
                         <?php if (isManager()): ?>
                         <form method="post" action="index.php" onsubmit="return confirm('DROP table <?= h($t) ?> and all its data?');">
                             <input type="hidden" name="do" value="table_drop"><input type="hidden" name="table" value="<?= h($t) ?>">
@@ -1824,91 +2181,305 @@ $navAdmin = ['home' => 'Overview', 'rewards' => 'Rewards', 'tables' => 'Tables',
     </div></div>
     <?php endif; ?>
 
+    <?php if ($sel): ?>
+    <?php
+        [$scols, $spks] = getCols($conn, $sel);
+        $kinfo = keyInfo($conn, $sel);
+        $draftKey = strtolower($sel);
+        $draftSql = $_SESSION['sql_draft'][$draftKey] ?? '';
+        unset($_SESSION['sql_draft'][$draftKey]);
+        $createRow = $conn->query('SHOW CREATE TABLE ' . bq($sel))->fetch_assoc();
+        $createSql = $createRow['Create Table'] ?? '';
+    ?>
+    <div class="win" id="struct"><h2>Structure :: <?= h($sel) ?> :: <?= count($scols) ?> column(s)</h2><div class="body">
+        <div class="sunken" style="max-height:none;"><table class="grid">
+            <tr><th>#</th><th>Column</th><th>Data type</th><th>Allows NULL</th><th>Default</th><th>Key / notes</th><th>Action</th></tr>
+            <?php foreach ($scols as $i => $c): $lc = strtolower($c['Field']); ?>
+                <tr>
+                    <td><?= $i + 1 ?></td>
+                    <td><b><?= h($c['Field']) ?></b></td>
+                    <td><?= h($c['Type']) ?></td>
+                    <td><?= $c['Null'] === 'YES' ? 'yes' : 'no' ?></td>
+                    <td><?= cell($c['Default']) ?></td>
+                    <td>
+                        <?php if (isset($kinfo['pk'][$lc])): ?><span class="badge" style="background:#ffe08a;">PK</span> <?php endif; ?>
+                        <?php if (isset($kinfo['fk'][$lc])): ?><span class="badge" style="background:#bcd8ff;">FK &rarr; <?= h($kinfo['fk'][$lc]) ?></span> <?php endif; ?>
+                        <?php if (isset($kinfo['refd'][$lc])): ?><span class="badge past">used by <?= h($kinfo['refd'][$lc]) ?></span> <?php endif; ?>
+                        <?php if (stripos($c['Extra'], 'auto_increment') !== false): ?><span class="badge past">auto-increment</span><?php endif; ?>
+                    </td>
+                    <td class="act">
+                        <form method="post" action="index.php" onsubmit="return confirm('Remove column <?= h(addslashes($c['Field'])) ?> and all the data in it?');">
+                            <input type="hidden" name="do" value="col_drop">
+                            <input type="hidden" name="table" value="<?= h($sel) ?>">
+                            <input type="hidden" name="col_name" value="<?= h($c['Field']) ?>">
+                            <button class="btn danger">Remove</button>
+                        </form>
+                    </td>
+                </tr>
+            <?php endforeach; ?>
+        </table></div>
+        <p class="hint" style="margin-left:0;">Primary keys and foreign keys (and columns another table points at, or that the Events / Members / Rewards pages use) can't be removed: trying shows an error.</p>
+    </div></div>
+
+    <div class="win"><h2>Add column :: <?= h($sel) ?></h2><div class="body">
+        <form method="post" action="index.php" id="colForm">
+            <input type="hidden" name="do" value="col_add">
+            <input type="hidden" name="table" value="<?= h($sel) ?>">
+            <div class="formgrid">
+                <label class="field"><span>Name</span><input type="text" name="col_name" maxlength="64" placeholder="e.g. email" required></label>
+                <label class="field"><span>Data type</span>
+                    <select name="col_type" id="colType" style="width:100%;">
+                        <?php foreach (array_keys($COL_TYPES) as $ty): ?><option><?= $ty ?></option><?php endforeach; ?>
+                    </select>
+                </label>
+                <label class="field"><span>Size / precision</span><input type="text" name="col_size" id="colSize" placeholder=""></label>
+                <label class="field"><span>Default value</span><input type="text" name="col_default" placeholder="blank = NULL"></label>
+                <label class="field"><span>Allow NULL</span><input type="checkbox" name="col_null" value="1" checked> yes</label>
+            </div>
+            <button class="btn" type="submit">Add column</button>
+            <span class="hint" id="colHint"></span>
+        </form>
+    </div></div>
+    <script>
+    (function () {
+        var t = document.getElementById('colType'), sz = document.getElementById('colSize'), hint = document.getElementById('colHint');
+        var info = {
+            DECIMAL: ['10,2', 'size = total digits, digits after the point'],
+            CHAR: ['1', 'size = number of characters (1-255)'],
+            VARCHAR: ['255', 'size = max characters'],
+            TEXT: ['', 'long text; no default value allowed'],
+            DATE: ['', 'default like 2026-12-31'],
+            TIME: ['', 'default like 20:30:00'],
+            DATETIME: ['', 'default like 2026-12-31 20:30:00'],
+            TIMESTAMP: ['', 'default like 2026-12-31 20:30:00 or CURRENT_TIMESTAMP'],
+            BOOLEAN: ['', 'default 0 or 1']
+        };
+        function sync() {
+            var v = t.value, i = info[v];
+            var sized = (v === 'DECIMAL' || v === 'CHAR' || v === 'VARCHAR');
+            sz.disabled = !sized;
+            if (!sized) sz.value = '';
+            sz.placeholder = sized ? i[0] : 'n/a';
+            hint.textContent = i ? i[1] : '';
+        }
+        t.addEventListener('change', sync); sync();
+    })();
+    </script>
+
+    <div class="win"><h2>SQL for this table :: <?= h($sel) ?></h2><div class="body">
+        <form method="post" action="index.php">
+            <input type="hidden" name="do" value="table_sql">
+            <input type="hidden" name="table" value="<?= h($sel) ?>">
+            <p class="desc">Change the structure with an ALTER TABLE statement for this table only, e.g.
+                <code>ALTER TABLE <?= h(bq($sel)) ?> MODIFY COLUMN name VARCHAR(150), ADD COLUMN notes VARCHAR(200) NULL</code>.
+                Dropping a primary key or foreign key (or the column behind one) is refused.</p>
+            <textarea name="alter_sql" rows="3" spellcheck="false"><?= h($draftSql !== '' ? $draftSql : 'ALTER TABLE ' . bq($sel) . ' ') ?></textarea>
+            <p><button class="btn" onclick="return confirm('Run this ALTER TABLE statement?');">Run SQL</button></p>
+        </form>
+        <details><summary>Current definition (SHOW CREATE TABLE)</summary><pre><?= h($createSql) ?></pre></details>
+    </div></div>
+    <?php endif; ?>
+
     <?php if ($sel) recordsPanel($conn, $sel, 'tables'); ?>
 
-<?php /* ===================== QUERIES ===================== */ elseif ($page === 'queries'):
-    $editQ = null;
-    if (isManager() && isset($_GET['edit'])) $editQ = getSavedQuery($conn, (int)$_GET['edit']);
-    if ($adhoc !== null) {
-        $fv = ['query_id' => (int)($_POST['query_id'] ?? 0), 'label' => $_POST['label'] ?? '', 'description' => $_POST['description'] ?? '', 'sql_text' => $adhocSql];
-    } elseif ($editQ) {
-        $fv = $editQ;
+<?php /* ===================== EMPLOYEES / VENUES / ARTISTS (admin) ===================== */ elseif (isset($ENT[$page])):
+    $E = $ENT[$page];
+    $eQ = trim($_GET['q'] ?? ''); $eF = trim($_GET['f'] ?? '');
+    $eqs = entQs($eQ, $eF);
+    $venueOpts = $page === 'employees' ? $conn->query("SELECT venue_id, venue_name, city, state FROM Venue ORDER BY venue_name")->fetch_all(MYSQLI_ASSOC) : [];
+    $entW = pageCanWrite($page);
+
+    // filter dropdown
+    $fOpts = [];   // [value, label]
+    if ($E['filter']['kind'] === 'venue') {
+        foreach ($venueOpts as $v) $fOpts[] = [(string)$v['venue_id'], $v['venue_name']];
     } else {
-        $fv = ['query_id' => 0, 'label' => '', 'description' => '', 'sql_text' => ''];
+        $col = $E['filter']['col'];
+        foreach ($conn->query("SELECT DISTINCT $col AS x FROM {$E['table']} {$E['alias']} WHERE $col IS NOT NULL AND $col <> '' ORDER BY x")->fetch_all(MYSQLI_ASSOC) as $r) $fOpts[] = [$r['x'], $r['x']];
     }
+
+    // list
+    $w = []; $pa = []; $ty = '';
+    if ($eQ !== '') {
+        $parts = [];
+        foreach ($E['search'] as $c) { $parts[] = "$c LIKE ?"; $pa[] = '%' . $eQ . '%'; $ty .= 's'; }
+        if (ctype_digit($eQ)) { $parts[] = $E['alias'] . '.' . $E['pk'] . ' = ?'; $pa[] = (int)$eQ; $ty .= 'i'; }
+        $w[] = '(' . implode(' OR ', $parts) . ')';
+    }
+    if ($eF !== '') { $w[] = $E['filter']['col'] . ' = ?'; $pa[] = $eF; $ty .= 's'; }
+    $sql = $E['select'] . ($w ? ' WHERE ' . implode(' AND ', $w) : '') . ' ORDER BY ' . $E['order'];
+    $st = $conn->prepare($sql);
+    if ($pa) $st->bind_param($ty, ...$pa);
+    $st->execute();
+    $rowsE = $st->get_result()->fetch_all(MYSQLI_ASSOC);
+    foreach ($E['counts'] ?? [] as $c) {   // how many events / employees use each row (counted outside the staff limits)
+        $map = [];
+        foreach ($rootConn->query($c[2])->fetch_all(MYSQLI_ASSOC) as $x) $map[$x['k']] = (int)$x['c'];
+        foreach ($rowsE as $i => $r) $rowsE[$i][$c[0]] = $map[$r[$E['pk']]] ?? 0;
+    }
+
+    // add / edit
+    $rec = []; foreach ($E['fields'] as $f) $rec[$f['name']] = '';
+    $rec[$E['pk']] = 0; $eEditing = false;
+    $eEditId = $entW ? (int)($_GET['edit'] ?? 0) : 0;
+    if ($eEditId > 0) {
+        $st = $conn->prepare("SELECT * FROM {$E['table']} WHERE {$E['pk']} = ?");
+        $st->bind_param('i', $eEditId); $st->execute();
+        $hit = $st->get_result()->fetch_assoc();
+        if ($hit) { $rec = $hit; $eEditing = true; }
+    }
+    $pkn = $E['pk'];
 ?>
-    <div class="win"><h2>Saved Queries</h2><div class="body">
-        <?php queryList($conn, 'queries', true, ''); ?>
-    </div></div>
-    <?php
-    if ($adhoc !== null) {
-        resultWin('Result (not saved)', '', $adhocSql, $adhoc);
-    } elseif ($runId && ($q = getSavedQuery($conn, $runId))) {
-        resultWin($q['label'], $q['description'], $q['sql_text'], runSql($conn, $q['sql_text']));
-    }
-    ?>
-    <?php if (isManager()): ?>
-    <div class="win" id="form"><h2><?= $fv['query_id'] ? 'Edit Query #' . (int)$fv['query_id'] : 'New Query' ?></h2><div class="body">
-        <form method="post" action="index.php?page=queries">
-            <input type="hidden" name="query_id" value="<?= (int)$fv['query_id'] ?>">
-            <div class="field"><span>Name</span><input type="text" name="label" value="<?= h($fv['label']) ?>"></div>
-            <div class="field"><span>Description</span><input type="text" name="description" value="<?= h($fv['description']) ?>"></div>
-            <div class="field"><span>SQL</span><textarea name="sql_text" rows="8"><?= h($fv['sql_text']) ?></textarea></div>
-            <button class="btn" name="do" value="query_save">Save</button>
-            <button class="btn" name="do" value="query_run">Run only (don't save)</button>
-            <?php if ($fv['query_id']): ?><a class="btn" href="index.php?page=queries">Cancel</a><?php endif; ?>
+    <div class="win"><h2>Find <?= h($E['plural']) ?></h2><div class="body">
+        <form method="get" action="index.php" class="row">
+            <input type="hidden" name="page" value="<?= h($page) ?>">
+            <input type="text" name="q" value="<?= h($eQ) ?>" placeholder="search name / number" style="width:200px;">
+            <span><?= h($E['filter']['label']) ?>:</span>
+            <select name="f" onchange="this.form.submit()">
+                <option value="">All</option>
+                <?php foreach ($fOpts as $o): ?><option value="<?= h($o[0]) ?>" <?= (string)$o[0] === $eF ? 'selected' : '' ?>><?= h($o[1]) ?></option><?php endforeach; ?>
+            </select>
+            <button class="btn">Search</button>
+            <a class="btn" href="index.php?page=<?= h($page) ?>">Clear</a>
         </form>
+    </div></div>
+
+    <div class="win"><h2><?= h($E['plural']) ?> :: <?= count($rowsE) ?> shown</h2><div class="body">
+        <div class="sunken"><table class="grid">
+            <tr><th>#</th>
+                <?php foreach ($E['fields'] as $f): ?><th><?= h($f['label']) ?></th><?php endforeach; ?>
+                <?php foreach ($E['counts'] ?? [] as $c): ?><th><?= h($c[1]) ?></th><?php endforeach; ?>
+                <?php if ($entW): ?><th>Actions</th><?php endif; ?></tr>
+            <?php foreach ($rowsE as $r): ?>
+                <tr>
+                    <td><?= (int)$r[$pkn] ?></td>
+                    <?php foreach ($E['fields'] as $f):
+                        $show = $f['show'] ?? '';
+                        if ($show === 'money') $out = $r[$f['name']] === null ? '<i class="null">-</i>' : '$' . number_format((float)$r[$f['name']], 2);
+                        elseif ($show !== '') $out = h($r[$show]);
+                        else $out = cell($r[$f['name']]);
+                        if ($f['type'] === 'int' && $r[$f['name']] !== null) $out = number_format((int)$r[$f['name']]); ?>
+                        <td><?= $out ?></td>
+                    <?php endforeach; ?>
+                    <?php foreach ($E['counts'] ?? [] as $c): ?><td><?= (int)$r[$c[0]] ?></td><?php endforeach; ?>
+                    <?php if ($entW): ?><td class="act">
+                        <a class="btn" href="index.php?page=<?= h($page) ?>&edit=<?= (int)$r[$pkn] ?><?= h($eqs) ?>#form">Edit</a>
+                        <form method="post" action="index.php" onsubmit="return confirm('Remove <?= h($E['label']) ?> #<?= (int)$r[$pkn] ?>?');">
+                            <input type="hidden" name="do" value="ent_delete">
+                            <input type="hidden" name="ent" value="<?= h($page) ?>">
+                            <input type="hidden" name="id" value="<?= (int)$r[$pkn] ?>">
+                            <input type="hidden" name="f_q" value="<?= h($eQ) ?>">
+                            <input type="hidden" name="f_f" value="<?= h($eF) ?>">
+                            <button class="btn danger">Remove</button>
+                        </form>
+                    </td><?php endif; ?>
+                </tr>
+            <?php endforeach; ?>
+            <?php if (!$rowsE): ?><tr><td colspan="<?= count($E['fields']) + count($E['counts'] ?? []) + 2 ?>">Nothing matches.</td></tr><?php endif; ?>
+        </table></div>
+    </div></div>
+
+    <?php if ($entW): ?>
+    <div class="win" id="form"><h2><?= $eEditing ? 'Edit ' . h(ucfirst($E['label'])) . ' #' . (int)$rec[$pkn] : 'Add ' . h(ucfirst($E['label'])) ?></h2><div class="body">
+        <details <?= $eEditing ? 'open' : '' ?>>
+            <summary class="bigbtn"><?= $eEditing ? 'Editing ' . h($E['label']) . ' #' . (int)$rec[$pkn] : '+ Add new ' . h($E['label']) ?></summary>
+            <form method="post" action="index.php">
+                <input type="hidden" name="do" value="ent_save">
+                <input type="hidden" name="ent" value="<?= h($page) ?>">
+                <input type="hidden" name="id" value="<?= (int)$rec[$pkn] ?>">
+                <input type="hidden" name="f_q" value="<?= h($eQ) ?>">
+                <input type="hidden" name="f_f" value="<?= h($eF) ?>">
+                <div class="formgrid">
+                    <?php foreach ($E['fields'] as $f): ?>
+                        <label class="field"><span><?= h($f['label']) ?><?= $f['req'] ? ' *' : '' ?></span>
+                            <?php if ($f['type'] === 'fk'): ?>
+                                <select name="<?= h($f['name']) ?>" style="width:100%;" <?= $f['req'] ? 'required' : '' ?>>
+                                    <option value="">- choose a venue -</option>
+                                    <?php foreach ($venueOpts as $v): ?>
+                                        <option value="<?= (int)$v['venue_id'] ?>" <?= (string)$v['venue_id'] === (string)$rec[$f['name']] ? 'selected' : '' ?>><?= h($v['venue_name'] . ' (' . trim($v['city'] . ', ' . trim($v['state'])) . ')') ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            <?php else: ?>
+                                <input type="text" name="<?= h($f['name']) ?>" value="<?= h($rec[$f['name']]) ?>"
+                                       <?= $f['type'] === 'text' ? 'maxlength="' . (int)$f['max'] . '"' : 'inputmode="decimal"' ?> <?= $f['req'] ? 'required' : '' ?>>
+                            <?php endif; ?>
+                        </label>
+                    <?php endforeach; ?>
+                </div>
+                <button class="btn" type="submit"><?= $eEditing ? 'Save changes' : 'Add ' . h($E['label']) ?></button>
+                <?php if ($eEditing): ?><a class="btn" href="index.php?page=<?= h($page) ?><?= h($eqs) ?>">Cancel</a><?php endif; ?>
+                <span class="hint">* required. The number is assigned automatically.</span>
+            </form>
+        </details>
     </div></div>
     <?php endif; ?>
 
-<?php /* ===================== VIEWS ===================== */ elseif ($page === 'views'):
-    $views = listViews($conn);
-    $viewName = $_GET['view'] ?? '';
-    $editV = isManager() ? ($_GET['edit'] ?? '') : '';
-    $fvName = ''; $fvSql = ''; $fvOrig = '';
-    if ($editV && in_array(strtolower($editV), array_map('strtolower', $views)) && ident($editV)) {
-        $st = $conn->prepare("SELECT VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?");
-        $st->bind_param("s", $editV);
-        $st->execute();
-        $d = $st->get_result()->fetch_assoc();
-        $fvName = $editV; $fvOrig = $editV; $fvSql = $d['VIEW_DEFINITION'] ?? '';
-    }
+<?php /* ===================== BLOCKED (staff: nothing to show) ===================== */ elseif ($page === 'blocked'): ?>
+
+<?php /* ===================== PERMISSIONS (admin) ===================== */ elseif ($page === 'permissions'):
+    $rels = listRelations($conn);
+    $det = staffAccessDetail($conn, $STAFF_DB['user']);
+    $staffExists = true;
+    try {
+        $st = $conn->prepare("SELECT COUNT(*) AS c FROM mysql.user WHERE User = ? AND Host = 'localhost'");
+        $st->bind_param("s", $STAFF_DB['user']); $st->execute();
+        $staffExists = (int)$st->get_result()->fetch_assoc()['c'] > 0;
+    } catch (mysqli_sql_exception $e) { /* can't tell: assume it exists */ }
 ?>
-    <div class="win"><h2>All Views</h2><div class="body">
-        <div class="sunken"><table class="grid">
-            <tr><th>View</th><th>Actions</th></tr>
-            <?php foreach ($views as $v): ?>
-                <tr><td><?= h($v) ?></td><td class="act">
-                    <a class="btn" href="index.php?page=views&view=<?= urlencode($v) ?>#results">Open</a>
-                    <?php if (isManager()): ?>
-                    <a class="btn" href="index.php?page=views&edit=<?= urlencode($v) ?>#form">Edit</a>
-                    <form method="post" action="index.php" onsubmit="return confirm('Drop view <?= h($v) ?>?');">
-                        <input type="hidden" name="do" value="view_drop"><input type="hidden" name="name" value="<?= h($v) ?>">
-                        <button class="btn danger">Drop</button>
-                    </form>
-                    <?php endif; ?>
-                </td></tr>
-            <?php endforeach; ?>
-            <?php if (!$views): ?><tr><td colspan="2">No views.</td></tr><?php endif; ?>
-        </table></div>
-    </div></div>
-    <?php
-    if ($viewName && in_array(strtolower($viewName), array_map('strtolower', $views)) && ident($viewName)) {
-        resultWin("View: $viewName", "Current contents of the view.", "SELECT * FROM `$viewName`;", runSql($conn, "SELECT * FROM `$viewName`"));
-    }
-    ?>
-    <?php if (isManager()): ?>
-    <div class="win" id="form"><h2><?= $fvOrig ? 'Edit View: ' . h($fvOrig) : 'New View' ?></h2><div class="body">
+    <?php if (!$staffExists): ?><div class="msg err">The staff database user <b><?= h($STAFF_DB['user']) ?></b> doesn't exist yet. Re-import the .sql file to create it, then set permissions here.</div><?php endif; ?>
+    <div class="win"><h2>Staff permissions</h2><div class="body">
+        <p class="desc">Choose which pages <b>staff</b> get, and what they can do with each table and view. <b>Read</b> = look only. <b>Read &amp; write</b> = add, edit and remove rows. Views are read-only. This sets the real MySQL permissions of <code><?= h($STAFF_DB['user']) ?></code>, so it applies everywhere. Managers always have full access.</p>
         <form method="post" action="index.php">
-            <input type="hidden" name="do" value="view_save">
-            <input type="hidden" name="orig" value="<?= h($fvOrig) ?>">
-            <div class="field"><span>View name</span><input type="text" name="name" value="<?= h($fvName) ?>" <?= $fvOrig ? 'readonly' : '' ?>></div>
-            <div class="field"><span>SELECT statement</span><textarea name="sql" rows="8" placeholder="SELECT ... FROM ..."><?= h($fvSql) ?></textarea></div>
-            <button class="btn"><?= $fvOrig ? 'Save changes' : 'Create view' ?></button>
-            <?php if ($fvOrig): ?><a class="btn" href="index.php?page=views">Cancel</a><?php endif; ?>
+            <h3 style="margin:0 0 4px;">Pages</h3>
+            <p class="desc">Which pages appear in the staff menu. <b>View only</b> hides the add / edit / remove options. A page also needs the table permissions listed under "Needs" (below).</p>
+            <div class="sunken" style="max-height:none; margin-bottom:8px;"><table class="grid">
+                <tr><th>Page</th><th>Hidden</th><th>View only</th><th>View &amp; edit</th><th>Needs (tables / views)</th><th>Status for staff</th></tr>
+                <?php foreach ($STAFF_PAGES as $pg):
+                    $pl = $PAGE_LEVELS[$pg] ?? 'none';
+                    $missR = []; $missW = [];
+                    foreach ($PAGE_NEEDS[$pg] as $r) if (($det[$r]['level'] ?? 'none') === 'none') $missR[] = displayName($r);
+                    foreach ($PAGE_WRITE[$pg] as $r) if (($det[$r]['level'] ?? 'none') !== 'write') $missW[] = displayName($r); ?>
+                    <tr>
+                        <td><b><?= h(ucfirst($pg)) ?></b></td>
+                        <td><input type="radio" name="pages[<?= h($pg) ?>]" value="none"  <?= $pl === 'none' ? 'checked' : '' ?>></td>
+                        <td><input type="radio" name="pages[<?= h($pg) ?>]" value="read"  <?= $pl === 'read' ? 'checked' : '' ?>></td>
+                        <td><input type="radio" name="pages[<?= h($pg) ?>]" value="write" <?= $pl === 'write' ? 'checked' : '' ?>></td>
+                        <td class="wrap">read: <?= h(implode(', ', array_map('displayName', $PAGE_NEEDS[$pg]))) ?><br>edit: write on <?= h(implode(', ', array_map('displayName', $PAGE_WRITE[$pg]))) ?></td>
+                        <td class="wrap">
+                            <?php if ($pl === 'none'): ?><span class="hint" style="margin-left:0;">hidden</span>
+                            <?php elseif ($missR): ?><b style="color:#a00000;">hidden: no read on <?= h(implode(', ', $missR)) ?></b>
+                            <?php elseif ($pl === 'write' && $missW): ?><b style="color:#a06000;">view only: no write on <?= h(implode(', ', $missW)) ?></b>
+                            <?php else: ?><b style="color:#006000;"><?= $pl === 'write' ? 'view &amp; edit' : 'view only' ?></b><?php endif; ?>
+                        </td>
+                    </tr>
+                <?php endforeach; ?>
+            </table></div>
+            <h3 style="margin:0 0 4px;">Tables &amp; views</h3>
+            <div class="sunken" style="max-height:none;"><table class="grid">
+                <tr><th>Relation</th><th>Type</th><th>No access</th><th>Read</th><th>Read &amp; write</th><th>Used by</th></tr>
+                <?php foreach ($rels as $rel):
+                    $n = $rel['name']; $k = strtolower($n);
+                    $d = $det[$k] ?? ['level' => 'none', 'custom' => false];
+                    $isV = $rel['type'] === 'view'; ?>
+                    <tr>
+                        <td><b><?= h(displayName($n)) ?></b>
+                            <?php if ($d['custom']): ?><span class="badge" style="background:#ffffa0;" title="Grants don't exactly match a level. Saving will reset them to the chosen level.">custom</span><?php endif; ?>
+                            <?php if (isset($STAFF_LOCKED_COLUMNS[$k])): ?><br><span class="hint" style="margin-left:0;">column <?= h(implode(', ', $STAFF_LOCKED_COLUMNS[$k])) ?> is always read-only for staff</span><?php endif; ?>
+                        </td>
+                        <td><?= $isV ? 'view' : 'table' ?></td>
+                        <td><input type="radio" name="access[<?= h($n) ?>]" value="none"  <?= $d['level'] === 'none' ? 'checked' : '' ?>></td>
+                        <td><input type="radio" name="access[<?= h($n) ?>]" value="read"  <?= $d['level'] === 'read' ? 'checked' : '' ?>></td>
+                        <td><input type="radio" name="access[<?= h($n) ?>]" value="write" <?= $d['level'] === 'write' && !$isV ? 'checked' : '' ?> <?= $isV ? 'disabled' : '' ?>></td>
+                        <td><?= h($USED_BY[$k] ?? '-') ?></td>
+                    </tr>
+                <?php endforeach; ?>
+            </table></div>
+            <p>
+                <button class="btn" name="do" value="perm_save">Save permissions</button>
+                <button class="btn" name="do" value="perm_reset" onclick="return confirm('Reset staff permissions to the recommended defaults?');">Reset to defaults</button>
+            </p>
         </form>
     </div></div>
-    <?php endif; ?>
 
 <?php /* ===================== TRIGGERS ===================== */ elseif ($page === 'triggers'):
     $trigs = listTriggers($conn);
