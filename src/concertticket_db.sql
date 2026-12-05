@@ -1,11 +1,13 @@
 CREATE SCHEMA IF NOT EXISTS ConcertTicketDB;
 USE ConcertTicketDB;
 
+DROP VIEW IF EXISTS event_tickets;
 DROP VIEW IF EXISTS tier_summary;
 DROP VIEW IF EXISTS loyalty;
 DROP PROCEDURE IF EXISTS Get_Customer_Bookings;
 DROP FUNCTION IF EXISTS Get_Concert_Revenue;
 
+DROP TABLE IF EXISTS Staff_Page;
 DROP TABLE IF EXISTS Employee;
 DROP TABLE IF EXISTS Concert_Performer;
 DROP TABLE IF EXISTS Performer;
@@ -16,14 +18,18 @@ DROP TABLE IF EXISTS Concert;
 DROP TABLE IF EXISTS Venue;
 DROP TABLE IF EXISTS Reward_Tier;
 
+-- tier_id is AUTO_INCREMENT (the Rewards page adds tiers without typing an id).
+-- threshold is the minimum ticket count for the tier. It is NOT NULL and UNIQUE because the
+-- auto_upgrade trigger picks the tier with the highest threshold a customer has reached.
+-- Keep one tier at threshold 0 so every customer always has a tier.
 CREATE TABLE Reward_Tier (
-tier_id INT PRIMARY KEY,
+tier_id INT AUTO_INCREMENT PRIMARY KEY,
 tier_name VARCHAR(100) NOT NULL,
-threshold INT,
+threshold INT NOT NULL UNIQUE,
 perk VARCHAR(250));
 
 CREATE TABLE Venue (
-venue_id INT PRIMARY KEY,
+venue_id INT AUTO_INCREMENT PRIMARY KEY,
 venue_name VARCHAR(100),
 state VARCHAR(100),
 city VARCHAR(100),
@@ -31,8 +37,10 @@ capacity INT,
 fixed_cost DECIMAL(12, 2)
 );
 
+-- concert_id is AUTO_INCREMENT: the website adds events without typing an id.
+-- (Rows inserted below with explicit ids are fine; the counter continues after the highest one.)
 CREATE TABLE Concert (
-concert_id INT PRIMARY KEY,
+concert_id INT AUTO_INCREMENT PRIMARY KEY,
 concert_date DATE NOT NULL,
 start_time TIME NOT NULL,
 sold_out BOOLEAN DEFAULT FALSE,
@@ -42,8 +50,9 @@ FOREIGN KEY (venue_id) REFERENCES Venue(venue_id)
 
 
 
+-- customer_id is AUTO_INCREMENT: the Members page adds members without typing an id.
 CREATE TABLE Customer (
-customer_id INT PRIMARY KEY,
+customer_id INT AUTO_INCREMENT PRIMARY KEY,
 name VARCHAR(100) NOT NULL,
 age INT,
 sex VARCHAR(100),
@@ -61,22 +70,26 @@ payment_method VARCHAR(100),
 customer_id INT NOT NULL,
 FOREIGN KEY (customer_id) REFERENCES Customer(customer_id));
 
+-- ticket_id is AUTO_INCREMENT (the website creates tickets without typing ids).
+-- seat_num may be NULL: Regular and VIP tickets made by the website leave it empty,
+-- and every Floor ticket uses the seat "FLOOR".
+-- The old UNIQUE (concert_id, seat_num) rule was removed because many Floor tickets
+-- for one concert now share the seat "FLOOR".
 CREATE TABLE Ticket (
-ticket_id INT PRIMARY KEY,
+ticket_id INT AUTO_INCREMENT PRIMARY KEY,
 seat_type VARCHAR(100) NOT NULL,
-seat_num VARCHAR(100) NOT NULL,
+seat_num VARCHAR(100) NULL,
 price DECIMAL(10, 2) NOT NULL,
 ticket_status VARCHAR(100) NOT NULL,
 booking_id INT,
 concert_id INT NOT NULL,
 FOREIGN KEY (booking_id) REFERENCES Booking(booking_id),
-FOREIGN KEY (concert_id) REFERENCES Concert(concert_id),
-UNIQUE (concert_id, seat_num));
+FOREIGN KEY (concert_id) REFERENCES Concert(concert_id));
 
 
 
 CREATE TABLE Performer (
-performer_id INT PRIMARY KEY,
+performer_id INT AUTO_INCREMENT PRIMARY KEY,
 performer_name VARCHAR(100) NOT NULL,
 genre VARCHAR(100)
 );
@@ -90,7 +103,7 @@ CREATE TABLE Concert_Performer (
     FOREIGN KEY (performer_id) REFERENCES Performer(performer_id));
 
 CREATE TABLE Employee (
-employee_id INT PRIMARY KEY,
+employee_id INT AUTO_INCREMENT PRIMARY KEY,
 name VARCHAR(100) NOT NULL,
 role VARCHAR(100) NOT NULL,
 pay_per_concert DECIMAL(10, 2) NOT NULL,
@@ -123,10 +136,10 @@ INSERT INTO Concert VALUES
 
 INSERT INTO Customer VALUES
 (50041, 'Alex Johnson', 24, 'Male', '8154043782', 101),
-(50042, 'Taylor Smith', 28, 'Female', '4043785657', 103),
-(50043, 'Jordan Williams', 22, 'Male', '4152222956', 102),
+(50042, 'Taylor Smith', 28, 'Female', '4043785657', 101),
+(50043, 'Jordan Williams', 22, 'Male', '4152222956', 101),
 (50044, 'Morgan Davis', 31, 'Female', '3133334044', 101),
-(50055, 'Casey Brown', 26, 'Male', '2222222222', 104);
+(50055, 'Casey Brown', 26, 'Male', '2222222222', 101);
 
 INSERT INTO Booking VALUES
 (44000, 3002, '2026-10-03 08:23:31', 'Visa', 50041),
@@ -140,9 +153,10 @@ INSERT INTO Ticket VALUES
 (62032, 'VIP', 'A320', 125.35, 'Active', 44001, 30043),
 (62033, 'Regular', 'B2402', 45.45, 'Active', 44002, 30044),
 (62034, 'Regular', 'B2403', 45.45, 'Active', 44002, 30044),
+(62038, 'Regular', 'B2404', 45.45, 'Active', NULL, 30044),
 (62035, 'VIP', 'A300', 345.25, 'Active', 44003, 30040),
-(62036, 'Floor', 'F001', 25.34, 'Active', 44004, 30041),
-(62037, 'Floor', 'F002', 25.34, 'Active', NULL, 30041);
+(62036, 'Floor', 'FLOOR', 25.34, 'Active', 44004, 30041),
+(62037, 'Floor', 'FLOOR', 25.34, 'Active', NULL, 30041);
 
 INSERT INTO Performer VALUES
 (80023, 'Clarion', 'Shoegaze'),
@@ -216,21 +230,135 @@ DELIMITER ;
 
 
 -- Trigger - set concert sold_out to true if all tickets become unavailable
-DROP TRIGGER IF EXISTS update_ticket;
-DELIMITER $$
+USE ConcertTicketDB;
 
-CREATE TRIGGER update_ticket
-AFTER UPDATE ON Ticket
-FOR EACH ROW
+-- Works out how many tickets a member holds and puts them on the highest tier
+-- whose minimum (Reward_Tier.threshold) they have reached.
+DROP PROCEDURE IF EXISTS refresh_member_tier;
+DELIMITER $$
+CREATE PROCEDURE refresh_member_tier(IN p_customer_id INT)
 BEGIN
-    IF(SELECT COUNT(booking_id) = COUNT(*) FROM Ticket WHERE concert_id = NEW.concert_id)
-    THEN
-        UPDATE Concert
-            SET sold_out = TRUE WHERE concert_id = NEW.concert_id;
+    DECLARE t_total INT;
+    DECLARE new_tier INT;
+
+    SELECT COUNT(*) INTO t_total
+    FROM Ticket t
+    JOIN Booking b ON b.booking_id = t.booking_id
+    WHERE b.customer_id = p_customer_id;
+
+    SELECT tier_id INTO new_tier
+    FROM Reward_Tier
+    WHERE threshold <= t_total
+    ORDER BY threshold DESC
+    LIMIT 1;
+
+    IF new_tier IS NOT NULL THEN
+        UPDATE Customer
+        SET tier_id = new_tier
+        WHERE customer_id = p_customer_id AND tier_id <> new_tier;
     END IF;
 END$$
 DELIMITER ;
 
+-- 1) A ticket is created already attached to a booking
+DROP TRIGGER IF EXISTS auto_upgrade;
+DELIMITER $$
+CREATE TRIGGER auto_upgrade
+AFTER INSERT ON Ticket
+FOR EACH ROW
+BEGIN
+    DECLARE c_customer_id INT;
+
+    IF NEW.booking_id IS NOT NULL THEN
+        SELECT customer_id INTO c_customer_id FROM Booking WHERE booking_id = NEW.booking_id;
+        CALL refresh_member_tier(c_customer_id);
+    END IF;
+END$$
+DELIMITER ;
+
+-- 2) An existing ticket gets a booking (a sale), or loses one (a refund / reopen)
+DROP TRIGGER IF EXISTS auto_upgrade_on_update;
+DELIMITER $$
+CREATE TRIGGER auto_upgrade_on_update
+AFTER UPDATE ON Ticket
+FOR EACH ROW
+BEGIN
+    DECLARE new_customer INT;
+    DECLARE old_customer INT;
+
+    IF NOT (NEW.booking_id <=> OLD.booking_id) THEN
+        IF NEW.booking_id IS NOT NULL THEN
+            SELECT customer_id INTO new_customer FROM Booking WHERE booking_id = NEW.booking_id;
+            CALL refresh_member_tier(new_customer);
+        END IF;
+        IF OLD.booking_id IS NOT NULL THEN
+            SELECT customer_id INTO old_customer FROM Booking WHERE booking_id = OLD.booking_id;
+            CALL refresh_member_tier(old_customer);
+        END IF;
+    END IF;
+END$$
+DELIMITER ;
+
+-- Trigger - clear the sold_out flag when a ticket's booking is removed (booking_id set back to NULL)
+USE ConcertTicketDB;
+
+-- Sets Concert.sold_out for one concert: TRUE when it has tickets and every one has a booking,
+-- otherwise FALSE.
+DROP PROCEDURE IF EXISTS refresh_sold_out;
+DELIMITER $$
+CREATE PROCEDURE refresh_sold_out(IN p_concert_id INT)
+BEGIN
+    DECLARE total INT;
+    DECLARE sold INT;
+
+    SELECT COUNT(*), COUNT(booking_id) INTO total, sold
+    FROM Ticket
+    WHERE concert_id = p_concert_id;
+
+    UPDATE Concert
+    SET sold_out = (total > 0 AND sold = total)
+    WHERE concert_id = p_concert_id;
+END$$
+DELIMITER ;
+
+-- Replace the two old triggers with versions that react to every ticket change
+DROP TRIGGER IF EXISTS update_ticket;
+DROP TRIGGER IF EXISTS ticket_reopen;
+DROP TRIGGER IF EXISTS sold_out_on_insert;
+DROP TRIGGER IF EXISTS sold_out_on_update;
+DROP TRIGGER IF EXISTS sold_out_on_delete;
+
+DELIMITER $$
+CREATE TRIGGER sold_out_on_insert
+AFTER INSERT ON Ticket
+FOR EACH ROW
+BEGIN
+    CALL refresh_sold_out(NEW.concert_id);
+END$$
+
+-- Any update to a ticket (booking added or removed, status or price changed, moved to another concert)
+CREATE TRIGGER sold_out_on_update
+AFTER UPDATE ON Ticket
+FOR EACH ROW
+BEGIN
+    CALL refresh_sold_out(NEW.concert_id);
+    IF NOT (OLD.concert_id <=> NEW.concert_id) THEN
+        CALL refresh_sold_out(OLD.concert_id);
+    END IF;
+END$$
+
+CREATE TRIGGER sold_out_on_delete
+AFTER DELETE ON Ticket
+FOR EACH ROW
+BEGIN
+    CALL refresh_sold_out(OLD.concert_id);
+END$$
+DELIMITER ;
+
+-- One-time fix for events already in the database
+UPDATE Concert c
+SET c.sold_out = EXISTS (SELECT 1 FROM Ticket t WHERE t.concert_id = c.concert_id)
+            AND NOT EXISTS (SELECT 1 FROM Ticket t WHERE t.concert_id = c.concert_id AND t.booking_id IS NULL);
 
 -- testing trigger
 
@@ -267,6 +395,22 @@ JOIN Booking b ON b.customer_id = c.customer_id
 JOIN Ticket t ON t.booking_id = b.booking_id
 GROUP BY rt.tier_id, rt.tier_name, rt.threshold
 ORDER BY rt.threshold;
+
+
+-- Event Tickets: every ticket (sold or not) with its booking # when sold.
+-- Used by the website's "View tickets" page for each event.
+CREATE VIEW event_tickets AS
+SELECT t.concert_id,
+       t.ticket_id,
+       t.seat_type,
+       t.seat_num,
+       t.price,
+       t.ticket_status,
+       CASE WHEN t.booking_id IS NULL THEN 'Available' ELSE 'Sold' END AS availability,
+       t.booking_id,
+       b.booking_number
+FROM Ticket t
+LEFT JOIN Booking b ON b.booking_id = t.booking_id;
 
 
 -- Query 1 - show all upcoming shows at Gabe's - aggregate and join
@@ -390,17 +534,26 @@ DELIMITER ;
 -- The website picks the role from the sidebar (manager needs a password in
 -- index.php). Staff then connects to MySQL as concert_staff, so the database
 -- itself enforces the limits. Manager uses the normal db.php (root) login.
--- Keep this in sync with $STAFF_TABLES / $STAFF_DB at the top of index.php.
+--
+-- The grants below are the RECOMMENDED DEFAULTS (the same ones the website's
+-- Admin tools > Permissions page uses for "Reset to defaults"). After importing,
+-- a manager can change what staff may read/write on that page; it runs
+-- GRANT / REVOKE on concert_staff for you.
 -- =====================================================================
 
--- Saved_Query is created by the website; create it here too so staff can be
--- granted access to it. (Not dropped above, so saved queries survive re-imports.)
-CREATE TABLE IF NOT EXISTS Saved_Query (
-    query_id INT AUTO_INCREMENT PRIMARY KEY,
-    label VARCHAR(150) NOT NULL,
-    description VARCHAR(500),
-    sql_text TEXT NOT NULL
+-- The old Queries feature is gone; remove its leftover table if present
+DROP TABLE IF EXISTS Saved_Query;
+
+-- Which pages staff see in the menu (set on the website's Permissions page):
+-- none = hidden, read = view only, write = view + add / edit / remove.
+-- By default staff get Events and Members only.
+CREATE TABLE Staff_Page (
+    page_name VARCHAR(30) PRIMARY KEY,
+    access_level VARCHAR(5) NOT NULL
 );
+INSERT INTO Staff_Page VALUES
+('events', 'write'), ('members', 'write'), 
+('rewards', 'none'), ('employees', 'none'), ('venues', 'none'), ('artists', 'none');
 
 -- Recreate users on every import so permission changes always apply
 DROP USER IF EXISTS 'concert_staff'@'localhost';
@@ -413,27 +566,29 @@ CREATE USER 'concert_manager'@'localhost' IDENTIFIED BY 'manager_pass_123';
 -- creating/dropping tables, views, triggers and routines)
 GRANT ALL PRIVILEGES ON ConcertTicketDB.* TO 'concert_manager'@'localhost';
 
--- STAFF, read only: reference data
-GRANT SELECT ON ConcertTicketDB.Reward_Tier        TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.Venue              TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.Concert            TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.Performer          TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.Concert_Performer  TO 'concert_staff'@'localhost';
+-- STAFF, read only: reference data, bookings and the views
+GRANT SELECT ON ConcertTicketDB.Reward_Tier   TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.Venue         TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.Booking       TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.loyalty       TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.tier_summary  TO 'concert_staff'@'localhost';
+GRANT SELECT ON ConcertTicketDB.event_tickets TO 'concert_staff'@'localhost';
 
--- STAFF, read + add + edit (no DELETE): day-to-day sales tables
-GRANT SELECT, INSERT, UPDATE ON ConcertTicketDB.Customer TO 'concert_staff'@'localhost';
-GRANT SELECT, INSERT, UPDATE ON ConcertTicketDB.Booking  TO 'concert_staff'@'localhost';
-GRANT SELECT, INSERT, UPDATE ON ConcertTicketDB.Ticket   TO 'concert_staff'@'localhost';
+-- STAFF, read + write (add / edit / remove rows): the tables the Events page uses
+GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Concert           TO 'concert_staff'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Concert_Performer TO 'concert_staff'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Performer         TO 'concert_staff'@'localhost';
+GRANT SELECT, INSERT, UPDATE, DELETE ON ConcertTicketDB.Ticket            TO 'concert_staff'@'localhost';
 
--- STAFF: may open the views and run saved queries / routines
-GRANT SELECT ON ConcertTicketDB.loyalty        TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.tier_summary   TO 'concert_staff'@'localhost';
-GRANT SELECT ON ConcertTicketDB.Saved_Query    TO 'concert_staff'@'localhost';
-GRANT EXECUTE ON PROCEDURE ConcertTicketDB.Get_Customer_Bookings TO 'concert_staff'@'localhost';
-GRANT EXECUTE ON FUNCTION  ConcertTicketDB.Get_Concert_Revenue   TO 'concert_staff'@'localhost';
+-- STAFF, members: view, add, edit and remove. UPDATE is granted per column on purpose, so staff
+-- can edit everything EXCEPT the reward tier (tier_id). Only managers may change tier_id.
+-- (The auto_upgrade trigger still changes tiers as members buy tickets, because
+-- triggers run with the table owner's rights.)
+GRANT SELECT, INSERT, DELETE ON ConcertTicketDB.Customer TO 'concert_staff'@'localhost';
+GRANT UPDATE (name, age, sex, contact_number) ON ConcertTicketDB.Customer TO 'concert_staff'@'localhost';
 
--- STAFF gets NO access to: Employee (pay data), and no DELETE, CREATE, DROP,
--- ALTER or TRIGGER privileges anywhere.
+-- STAFF gets NO access to Employee (pay data), and no CREATE, DROP, ALTER or
+-- TRIGGER privileges anywhere.
 
 FLUSH PRIVILEGES;
 
@@ -445,3 +600,5 @@ FLUSH PRIVILEGES;
 -- SELECT * FROM Booking;
 -- SELECT * FROM Ticket;
 -- SELECT * FROM Employee;
+
+-- Claude used for modifying triggers and views to better align with website functionality.
