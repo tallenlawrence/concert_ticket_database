@@ -5,13 +5,14 @@ session_start();
 /* ============================================================
    ACCESS CONTROL (roles: staff / manager)
    ------------------------------------------------------------
-   - Everyone starts as STAFF. Switching to MANAGER needs the password.
+   - Staff and manager roles are selected directly by the password entered at login.
    - Manager = full access (uses the db.php connection).
    - Staff   = limited. Staff connects to MySQL as the limited user created at the
      bottom of the .sql file. What that user may read/write is set by a manager on
      the Permissions page (Admin tools), which runs GRANT / REVOKE on that user.
    ============================================================ */
 define('MANAGER_PASS_SHA256', 'f8b6a971ee769eeb6134c9d6c18b07521fc6a2e1da7b1c7eb2f437d8c90027e3');
+define('STAFF_PASS_SHA256', 'ab51b3e9fc4e8f168a13161af3deca3bfcab733d6fcaefb6cc9cc29500411664'); // Login password: Staff_pass_123
 $STAFF_DB = ['user' => 'concert_staff', 'pass' => 'staff_pass_123'];
 
 // Pages everyone can open. Managers also get the Admin tools (see the sidebar).
@@ -140,6 +141,21 @@ function loadPageLevels($conn) {
     } catch (mysqli_sql_exception $e) { /* keep the defaults */ }
     return $lv;
 }
+// What customers (members) may do on their side of the site. All on by default; set on the Permissions page.
+$CUST_FEATURES = ['book' => 'Book tickets', 'bookings' => 'See their booking history', 'phone' => 'Change their phone number'];
+$CUST_ON = ['book' => true, 'bookings' => true, 'phone' => true];
+function custCan($f) { global $CUST_ON; return !empty($CUST_ON[$f]); }
+function loadCustFeatures($conn) {
+    global $CUST_FEATURES;
+    $on = array_fill_keys(array_keys($CUST_FEATURES), true);
+    try {
+        foreach ($conn->query("SELECT page_name, access_level FROM Staff_Page WHERE page_name LIKE 'cust\\_%'")->fetch_all(MYSQLI_ASSOC) as $r) {
+            $k = substr($r['page_name'], 5);
+            if (isset($on[$k])) $on[$k] = ($r['access_level'] !== 'none');
+        }
+    } catch (mysqli_sql_exception $e) { /* keep the defaults */ }
+    return $on;
+}
 function savePageLevels($conn, array $lv) {
     $conn->query("CREATE TABLE IF NOT EXISTS Staff_Page (page_name VARCHAR(30) PRIMARY KEY, access_level VARCHAR(5) NOT NULL)");
     $st = $conn->prepare("REPLACE INTO Staff_Page (page_name, access_level) VALUES (?, ?)");
@@ -153,27 +169,6 @@ function missingAccess(array $rels, $mode) {
 }
 
 if (!isset($_SESSION['role'])) $_SESSION['role'] = 'staff';
-
-// Role switching (handled before anything touches the database)
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($_POST['do'] ?? '', ['role_manager', 'role_staff'], true)) {
-    if ($_POST['do'] === 'role_staff') {
-        $_SESSION['role'] = 'staff';
-        session_regenerate_id(true);
-        $_SESSION['flash'][] = ['ok', 'Switched to STAFF.'];
-    } else {
-        $try = hash('sha256', (string)($_POST['password'] ?? ''));
-        if (hash_equals(MANAGER_PASS_SHA256, $try)) {
-            $_SESSION['role'] = 'manager';
-            session_regenerate_id(true);
-            $_SESSION['flash'][] = ['ok', 'Switched to MANAGER.'];
-        } else {
-            sleep(1);
-            $_SESSION['flash'][] = ['err', 'Wrong manager password.'];
-        }
-    }
-    header('Location: index.php');
-    exit;
-}
 
 /* ============================================================
    HELPERS
@@ -467,8 +462,32 @@ foreach ($found as $f) {
 // Bootstrap + table discovery above ran on the db.php connection.
 $dbWarn = '';
 $rootConn = $conn;
+// Persist the checkout price breakdown so booking history reflects the tier discount.
+try {
+    $pricingColumns = [
+        'subtotal' => 'DECIMAL(10,2) NOT NULL DEFAULT 0.00',
+        'discount_percent' => 'DECIMAL(5,2) NOT NULL DEFAULT 0.00',
+        'discount_amount' => 'DECIMAL(10,2) NOT NULL DEFAULT 0.00',
+        'total_amount' => 'DECIMAL(10,2) NOT NULL DEFAULT 0.00',
+    ];
+    foreach ($pricingColumns as $columnName => $columnDefinition) {
+        $checkColumn = $rootConn->prepare("SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'Booking' AND COLUMN_NAME = ?");
+        $checkColumn->bind_param('s', $columnName);
+        $checkColumn->execute();
+        if ((int)$checkColumn->get_result()->fetch_assoc()['n'] === 0) {
+            $rootConn->query("ALTER TABLE Booking ADD COLUMN `{$columnName}` {$columnDefinition}");
+        }
+    }
+} catch (Throwable $schemaError) {
+    $dbWarn = 'Booking checkout pricing fields could not be prepared. Check that the database account can ALTER the Booking table.';
+}
 $PAGE_LEVELS = loadPageLevels($rootConn);
-if (!isManager()) {
+$CUST_ON = loadCustFeatures($rootConn);
+$STAFF_PAGES[] = 'portal';
+$DEFAULT_PAGES['portal'] = 'read';
+$PAGE_NEEDS['portal'] = ['customer', 'reward_tier', 'booking', 'ticket', 'concert', 'venue'];
+$PAGE_WRITE['portal'] = [];
+if (($_SESSION['auth_mode'] ?? '') === 'staff') {
     try {
         $staffConn = new mysqli($host, $STAFF_DB['user'], $STAFF_DB['pass'], $dbname);
         $staffConn->set_charset('utf8mb4');
@@ -482,16 +501,27 @@ if (!isManager()) {
 // Staff only sees the tables they are allowed to read
 $tables = array_values(array_filter($tables, 'canRead'));
 
-$allowedPages = isManager() ? array_merge($STAFF_PAGES, $ADMIN_PAGES) : $STAFF_PAGES;
-$page = $_GET['page'] ?? (isset($_GET['table']) ? 'tables' : 'events');
-if (!in_array($page, array_merge($STAFF_PAGES, $ADMIN_PAGES), true)) $page = 'events';
-if (!in_array($page, $allowedPages, true)) {
-    go('index.php');
+$defaultLanding = in_array($_SESSION['auth_mode'] ?? '', ['staff', 'manager'], true) ? 'events' : 'portal';
+
+$page = $_GET['page'] ?? (isset($_GET['table']) ? 'tables' : $defaultLanding);
+
+$authMode = $_SESSION['auth_mode'] ?? '';
+if ($authMode === 'customer') {
+    // Customer sessions may only open customer-facing pages.
+    if (!in_array($page, ['portal', 'bookings', 'settings', 'checkout'], true)) $page = 'portal';
+    if (($page === 'bookings' && !custCan('bookings')) || ($page === 'checkout' && !custCan('book'))) $page = 'portal';
+} elseif (!in_array($authMode, ['staff', 'manager'], true)) {
+    // New visitors always land on the combined customer/staff login screen.
+    $page = 'portal';
+} else {
+    $allowedPages = isManager() ? array_merge($STAFF_PAGES, $ADMIN_PAGES) : $STAFF_PAGES;
+    if (!in_array($page, array_merge($STAFF_PAGES, $ADMIN_PAGES), true)) $page = 'events';
+    if (!in_array($page, $allowedPages, true)) go('index.php');
 }
 // Staff pages need some read access. Without it, show a notice instead of a broken page.
 $navPage = $page;
 $blockedFor = [];
-if (!isManager() && in_array($page, $STAFF_PAGES, true) && !pageCanRead($page)) {
+if (in_array($_SESSION['auth_mode'] ?? '', ['staff', 'manager'], true) && !isManager() && in_array($page, $STAFF_PAGES, true) && !pageCanRead($page)) {
     // go to a page they can open; if there is none, show an empty page
     foreach ($STAFF_PAGES as $alt) {
         if ($alt !== $page && pageCanRead($alt)) go('index.php?page=' . $alt);
@@ -576,6 +606,23 @@ function resolveArtists($conn, array $tokens) {
     return array_keys($ids);
 }
 
+function normPhone($s) {
+    return preg_replace('/\D+/', '', (string)$s);
+}
+function currentCustomerId() {
+    return (int)($_SESSION['customer_id'] ?? 0);
+}
+function customerTierDiscountPercent($perk) {
+    if (preg_match('/(\d+(?:\.\d+)?)\s*%/', (string)$perk, $match)) {
+        return max(0.0, min(100.0, (float)$match[1]));
+    }
+    return 0.0;
+}
+
+
+
+
+
 /* ============================================================
    POST ACTIONS (redirect after post, messages via flash)
    ============================================================ */
@@ -586,6 +633,16 @@ $COL_TYPES = ['INT' => 'int', 'BIGINT' => 'int', 'DECIMAL' => 'dec', 'DOUBLE' =>
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $do = $_POST['do'] ?? '';
+
+    // Unauthenticated visitors may only submit one of the two login forms.
+    // Customer sessions may only sign out; all staff actions require a staff/manager session.
+    $mode = $_SESSION['auth_mode'] ?? '';
+    $loginActions = ['customer_login', 'staff_login'];
+    if ($mode === 'customer' && !in_array($do, ['customer_logout', 'customer_checkout_preview', 'customer_purchase', 'customer_update_phone'], true)) go('index.php?page=portal');
+    if ($mode === 'customer' && in_array($do, ['customer_checkout_preview', 'customer_purchase'], true) && !custCan('book')) go('index.php?page=portal');
+    if ($mode === 'customer' && $do === 'customer_update_phone' && !custCan('phone')) go('index.php?page=settings');
+    if (!in_array($mode, ['staff', 'manager', 'customer'], true) && !in_array($do, $loginActions, true)) go('index.php');
+    if (in_array($mode, ['staff', 'manager'], true) && in_array($do, $loginActions, true)) go('index.php');
 
     // Server-side permission gate (hiding buttons is not enough)
     $managerOnly = ['trigger_save', 'trigger_drop', 'table_create', 'table_drop',
@@ -905,8 +962,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $newPages[$pg] = in_array($lv, ['none', 'read', 'write'], true) ? $lv : 'none';
                         }
                     }
+                    $custSave = [];
+                    foreach ($CUST_FEATURES as $fk => $fl) {
+                        $custSave['cust_' . $fk] = ($do === 'perm_reset' || isset($_POST['cust'][$fk])) ? 'write' : 'none';
+                    }
                     applyStaffAccess($conn, $STAFF_DB['user'], $levels, $isView);
-                    savePageLevels($conn, $newPages);
+                    savePageLevels($conn, $newPages + $custSave);
                     flash('ok', $do === 'perm_reset' ? 'Staff permissions reset to the recommended defaults.' : 'Staff permissions saved.');
                     $lowLv = [];
                     foreach ($levels as $n => $lv) $lowLv[strtolower($n)] = $lv;
@@ -1220,7 +1281,198 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $st->bind_param("i", $id); $st->execute();
                     flash('ok', "Member #$id removed.");
                     break;
+               
+                case 'customer_checkout_preview':
+                    $back = 'index.php?page=portal';
+                    if (($_SESSION['auth_mode'] ?? '') !== 'customer' || currentCustomerId() < 1) {
+                        flash('err', 'Please sign in as a customer before reserving tickets.');
+                        break;
+                    }
+                    $concertId = (int)($_POST['concert_id'] ?? 0);
+                    $ticketIds = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['ticket_ids'] ?? [])), fn($v) => $v > 0)));
+                    if ($concertId < 1 || !$ticketIds) {
+                        flash('err', 'Choose at least one available ticket.');
+                        $back = $concertId > 0 ? 'index.php?page=portal&tickets=' . $concertId : 'index.php?page=portal';
+                        break;
+                    }
+                    $marks = implode(',', array_fill(0, count($ticketIds), '?'));
+                    $sql = "SELECT ticket_id FROM Ticket WHERE concert_id=? AND booking_id IS NULL AND ticket_status='Active' AND ticket_id IN ($marks)";
+                    $st = $rootConn->prepare($sql);
+                    $params = array_merge([$concertId], $ticketIds);
+                    $st->bind_param('i' . str_repeat('i', count($ticketIds)), ...$params);
+                    $st->execute();
+                    $validIds = array_map('intval', array_column($st->get_result()->fetch_all(MYSQLI_ASSOC), 'ticket_id'));
+                    sort($validIds); $sortedIds = $ticketIds; sort($sortedIds);
+                    $st = $rootConn->prepare('SELECT concert_date FROM Concert WHERE concert_id=?');
+                    $st->bind_param('i', $concertId); $st->execute(); $event = $st->get_result()->fetch_assoc();
+                    if ($validIds !== $sortedIds || !$event || $event['concert_date'] < date('Y-m-d')) {
+                        flash('err', 'Some selected tickets are no longer available. Please choose again.');
+                        $back = 'index.php?page=portal&tickets=' . $concertId;
+                        break;
+                    }
+                    $_SESSION['pending_customer_checkout'] = ['concert_id' => $concertId, 'ticket_ids' => $ticketIds];
+                    $back = 'index.php?page=checkout';
+                    break;
 
+                case 'customer_purchase':
+                    $back = 'index.php?page=checkout';
+                    if (($_SESSION['auth_mode'] ?? '') !== 'customer' || currentCustomerId() < 1) {
+                        flash('err', 'Please sign in as a customer before reserving tickets.');
+                        break;
+                    }
+                    $pending = $_SESSION['pending_customer_checkout'] ?? [];
+                    $concertId = (int)($pending['concert_id'] ?? 0);
+                    $ticketIds = array_values(array_unique(array_filter(array_map('intval', (array)($pending['ticket_ids'] ?? [])), fn($v) => $v > 0)));
+                    $payment = (string)($_POST['payment_method'] ?? '');
+                    $allowedPayments = ['Card', 'CashApp', 'Paypal', 'Apple Pay', 'Visa', 'MasterCard'];
+                    if ($concertId < 1 || !$ticketIds || !in_array($payment, $allowedPayments, true)) {
+                        flash('err', 'Your checkout expired. Please select your tickets again and confirm a payment method.');
+                        unset($_SESSION['pending_customer_checkout']);
+                        $back = 'index.php?page=portal';
+                        break;
+                    }
+                    // Demo checkout only: records the selected payment method, never charges it.
+                    $lock = $rootConn->query("SELECT GET_LOCK('concert_customer_booking', 5) AS got_lock")->fetch_assoc();
+                    if ((int)($lock['got_lock'] ?? 0) !== 1) {
+                        flash('err', 'Ticket checkout is busy. Please try again.');
+                        break;
+                    }
+                    try {
+                        $rootConn->begin_transaction();
+                        $marks = implode(',', array_fill(0, count($ticketIds), '?'));
+                        $sql = "SELECT ticket_id, price FROM Ticket WHERE concert_id = ? AND booking_id IS NULL AND ticket_status = 'Active' AND ticket_id IN ($marks) FOR UPDATE";
+                        $st = $rootConn->prepare($sql);
+                        $params = array_merge([$concertId], $ticketIds);
+                        $st->bind_param('i' . str_repeat('i', count($ticketIds)), ...$params);
+                        $st->execute();
+                        $selectedRows = $st->get_result()->fetch_all(MYSQLI_ASSOC);
+                        $available = array_map('intval', array_column($selectedRows, 'ticket_id'));
+                        sort($available); $checkIds = $ticketIds; sort($checkIds);
+                        if ($available !== $checkIds) throw new RuntimeException('One or more selected tickets are no longer available. Please refresh and try again.');
+                        $st = $rootConn->prepare('SELECT concert_date FROM Concert WHERE concert_id = ?');
+                        $st->bind_param('i', $concertId); $st->execute();
+                        $event = $st->get_result()->fetch_assoc();
+                        if (!$event || $event['concert_date'] < date('Y-m-d')) throw new RuntimeException('Tickets can only be reserved for upcoming events.');
+                        $st = $rootConn->prepare('SELECT rt.perk FROM Customer c JOIN Reward_Tier rt ON rt.tier_id=c.tier_id WHERE c.customer_id=?');
+                        $customerId = currentCustomerId();
+                        $st->bind_param('i', $customerId); $st->execute();
+                        $tierRow = $st->get_result()->fetch_assoc();
+                        if (!$tierRow) throw new RuntimeException('Your customer account could not be found. Please sign in again.');
+                        $discountPercent = customerTierDiscountPercent($tierRow['perk'] ?? '');
+                        $subtotal = 0.0;
+                        foreach ($selectedRows as $selectedRow) $subtotal += (float)$selectedRow['price'];
+                        $discountAmount = round($subtotal * $discountPercent / 100, 2);
+                        $totalAmount = max(0, round($subtotal - $discountAmount, 2));
+                        $ids = $rootConn->query('SELECT COALESCE(MAX(booking_id), 43999) + 1 AS n FROM Booking')->fetch_assoc();
+                        $nums = $rootConn->query('SELECT COALESCE(MAX(booking_number), 3001) + 1 AS n FROM Booking')->fetch_assoc();
+                        $bookingId = (int)$ids['n']; $bookingNumber = (int)$nums['n'];
+                        $st = $rootConn->prepare('INSERT INTO Booking (booking_id, booking_number, purchase_date, payment_method, customer_id, subtotal, discount_percent, discount_amount, total_amount) VALUES (?, ?, NOW(), ?, ?, ?, ?, ?, ?)');
+                        $st->bind_param('iisidddd', $bookingId, $bookingNumber, $payment, $customerId, $subtotal, $discountPercent, $discountAmount, $totalAmount);
+                        $st->execute();
+                        $updateSql = "UPDATE Ticket SET booking_id = ? WHERE concert_id = ? AND booking_id IS NULL AND ticket_status = 'Active' AND ticket_id IN ($marks)";
+                        $st = $rootConn->prepare($updateSql);
+                        $updateParams = array_merge([$bookingId, $concertId], $ticketIds);
+                        $st->bind_param('ii' . str_repeat('i', count($ticketIds)), ...$updateParams);
+                        $st->execute();
+                        if ($st->affected_rows !== count($ticketIds)) throw new RuntimeException('Some tickets could not be reserved. No booking was created.');
+                        $rootConn->commit();
+                        unset($_SESSION['pending_customer_checkout']);
+                        flash('ok', 'Booking #' . $bookingNumber . ' confirmed. Total: $' . number_format($totalAmount, 2) . '. No payment was processed.');
+                        $back = 'index.php?page=bookings';
+                    } catch (Throwable $e) {
+                        $rootConn->rollback();
+                        flash('err', $e instanceof RuntimeException ? $e->getMessage() : 'Could not complete the booking. Please try again.');
+                    } finally {
+                        $rootConn->query("SELECT RELEASE_LOCK('concert_customer_booking')");
+                    }
+                    break;
+
+case 'customer_update_phone':
+    $back = 'index.php?page=settings';
+    $cid = currentCustomerId();
+    if ($cid <= 0) { $back = 'index.php?page=portal'; break; }
+    $rawPhone = trim((string)($_POST['phone'] ?? ''));
+    $digits = normPhone($rawPhone);
+    if (strlen($digits) < 7 || strlen($digits) > 15 || strlen($rawPhone) > 20) {
+        flash('err', 'Please enter a valid phone number (7 to 15 digits).');
+        break;
+    }
+    // Is another account already using this number? (compare digits only, so formatting doesn't matter)
+    $cleanCol = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(contact_number, ''), '-', ''), ' ', ''), '(', ''), ')', ''), '+', ''), '.', '')";
+    $st = $rootConn->prepare("SELECT customer_id FROM Customer WHERE $cleanCol = ? AND customer_id <> ? LIMIT 1");
+    $st->bind_param('si', $digits, $cid);
+    $st->execute();
+    if ($st->get_result()->fetch_assoc()) {
+        flash('err', 'That phone number is already in use by another account.');
+        break;
+    }
+    $st = $rootConn->prepare("UPDATE Customer SET contact_number = ? WHERE customer_id = ?");
+    $st->bind_param('si', $rawPhone, $cid);
+    $st->execute();
+    flash('ok', 'Your phone number was updated. Use it the next time you log in.');
+    break;
+
+case 'customer_login':
+    $back = 'index.php?page=portal';
+    $digits = normPhone($_POST['phone'] ?? '');
+    if (strlen($digits) < 7 || strlen($digits) > 15) {
+        flash('err', 'Please enter a valid phone number.');
+        break;
+    }
+    $cleanCol = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(contact_number, ''), '-', ''), ' ', ''), '(', ''), ')', ''), '+', ''), '.', '')";
+    $st = $rootConn->prepare("SELECT customer_id, name FROM Customer WHERE $cleanCol = ?");
+    $st->bind_param("s", $digits);
+    $st->execute();
+    $cust = $st->get_result()->fetch_assoc();
+    if (!$cust) {
+        sleep(1);
+        flash('err', 'No customer found with that phone number.');
+        break;
+    }
+    unset($_SESSION['role']);
+    $_SESSION['auth_mode'] = 'customer';
+    $_SESSION['customer_id'] = (int)$cust['customer_id'];
+    session_regenerate_id(true);
+    flash('ok', 'Signed in as ' . $cust['name'] . '.');
+    break;
+
+case 'staff_login':
+    $back = 'index.php';
+    $try = hash('sha256', (string)($_POST['staff_password'] ?? ''));
+    unset($_SESSION['customer_id']);
+
+    if (hash_equals(MANAGER_PASS_SHA256, $try)) {
+        $_SESSION['role'] = 'manager';
+        $_SESSION['auth_mode'] = 'manager';
+        session_regenerate_id(true);
+        flash('ok', 'Manager sign-in successful.');
+    } elseif (hash_equals(STAFF_PASS_SHA256, $try)) {
+        $_SESSION['role'] = 'staff';
+        $_SESSION['auth_mode'] = 'staff';
+        session_regenerate_id(true);
+        flash('ok', 'Staff sign-in successful.');
+    } else {
+        sleep(1);
+        flash('err', 'Incorrect staff or manager password.');
+    }
+    break;
+
+case 'staff_logout':
+    $back = 'index.php';
+    unset($_SESSION['customer_id'], $_SESSION['auth_mode']);
+    $_SESSION['role'] = 'staff';
+    session_regenerate_id(true);
+    flash('ok', 'Staff signed out.');
+    break;
+
+case 'customer_logout':
+    $back = 'index.php?page=portal';
+    unset($_SESSION['customer_id'], $_SESSION['auth_mode']);
+    $_SESSION['role'] = 'staff';
+    session_regenerate_id(true);
+    flash('ok', 'Signed out of customer account.');
+    break;
+ 
                 default:
                     flash('err', 'Unknown action.');
             }
@@ -1320,6 +1572,8 @@ function recordsPanel($conn, $t, $ret) {
 
 $flashes = $_SESSION['flash'] ?? [];
 unset($_SESSION['flash']);
+
+
 $navMain  = ['events' => 'Events', 'members' => 'Members', 'rewards' => 'Rewards', 'employees' => 'Employees', 'venues' => 'Venues', 'artists' => 'Artists'];
 $navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'permissions' => 'Permissions', 'triggers' => 'Triggers'];
 ?>
@@ -1390,6 +1644,7 @@ $navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'permissions' => 'Permi
     <!-- SIDEBAR -->
     <div class="win side">
         <h2>ConcertDB.exe</h2>
+        <?php if (in_array($_SESSION['auth_mode'] ?? '', ['staff', 'manager'], true)): ?>
         <div class="body" style="padding:4px;">
             <?php foreach ($navMain as $k => $label): if (!pageCanRead($k)) continue; ?>
                 <a href="index.php?page=<?= $k ?>" class="<?= $navPage === $k ? 'on' : '' ?>">&gt; <?= $label ?></a>
@@ -1401,21 +1656,20 @@ $navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'permissions' => 'Permi
                 <?php endforeach; ?>
             <?php endif; ?>
         </div>
-
-        <h2 style="margin-top:4px;">Role</h2>
         <div class="body">
             <div class="rolebadge <?= roleName() ?>"><?= strtoupper(roleName()) ?></div>
-            <form method="post" action="index.php">
-                <?php if (isManager()): ?>
-                    <input type="hidden" name="do" value="role_staff">
-                    <button class="btn" style="width:100%;">Switch to Staff</button>
-                <?php else: ?>
-                    <input type="hidden" name="do" value="role_manager">
-                    <input type="password" name="password" placeholder="manager password" autocomplete="off" style="margin-bottom:4px;">
-                    <button class="btn" style="width:100%;">Switch to Manager</button>
-                <?php endif; ?>
-            </form>
+            <form method="post" action="index.php" style="margin-top:5px;"><input type="hidden" name="do" value="staff_logout"><button class="btn" style="width:100%;">Log out</button></form>
         </div>
+        <?php elseif (($_SESSION['auth_mode'] ?? '') === 'customer'): ?>
+        <div class="body" style="padding:4px;">
+            <a href="index.php?page=portal" class="<?= $navPage === 'portal' ? 'on' : '' ?>">&gt; Dashboard</a>
+            <?php if (custCan('bookings')): ?><a href="index.php?page=bookings" class="<?= $navPage === 'bookings' ? 'on' : '' ?>">&gt; Bookings</a><?php endif; ?>
+            <a href="index.php?page=settings" class="<?= $navPage === 'settings' ? 'on' : '' ?>">&gt; Settings</a>
+            <form method="post" action="index.php" style="margin:8px 4px 4px;"><input type="hidden" name="do" value="customer_logout"><button class="btn" style="width:100%;">Log out</button></form>
+        </div>
+        <?php else: ?>
+        <div class="body">Customer and staff sign-in</div>
+        <?php endif; ?>
     </div>
 
     <!-- MAIN -->
@@ -1509,6 +1763,29 @@ $navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'permissions' => 'Permi
         $st->bind_param("i", $tkId); $st->execute();
         $tkEvent = $st->get_result()->fetch_assoc() ?: null;
     }
+    // Manager-only revenue view for one event, using the existing SQL function.
+    $revenueEvent = null; $eventRevenue = null; $revenueErr = '';
+    $revenueId = isManager() ? (int)($_GET['revenue'] ?? 0) : 0;
+    if ($revenueId > 0) {
+        try {
+            $st = $rootConn->prepare("SELECT c.concert_id, c.concert_date, c.start_time, v.venue_name, v.city, v.state
+                                     FROM Concert c JOIN Venue v ON v.venue_id = c.venue_id
+                                     WHERE c.concert_id = ?");
+            $st->bind_param('i', $revenueId);
+            $st->execute();
+            $revenueEvent = $st->get_result()->fetch_assoc() ?: null;
+            if ($revenueEvent) {
+                $st = $rootConn->prepare("SELECT Get_Concert_Revenue(?) AS revenue");
+                $st->bind_param('i', $revenueId);
+                $st->execute();
+                $revenueRow = $st->get_result()->fetch_assoc();
+                $eventRevenue = $revenueRow['revenue'] ?? null;
+            }
+        } catch (mysqli_sql_exception $e) {
+            $revenueErr = 'Could not calculate event revenue. Make sure the Get_Concert_Revenue function exists and the database user has permission to execute it: ' . $e->getMessage();
+        }
+    }
+
     if ($tkEvent) {
         $tkAvail = $_GET['avail'] ?? 'all';
         if (!in_array($tkAvail, ['all', 'Sold', 'Available'], true)) $tkAvail = 'all';
@@ -1624,6 +1901,23 @@ $navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'permissions' => 'Permi
         <?php endif; ?>
     </div></div>
 
+<?php elseif ($revenueId > 0): ?>
+    <div class="win"><h2>Revenue :: Event #<?= (int)$revenueId ?></h2><div class="body">
+        <?php if ($revenueEvent): ?>
+            <p class="desc"><b><?= h(date('D, M j, Y', strtotime($revenueEvent['concert_date']))) ?></b>
+                at <?= h(date('g:i A', strtotime($revenueEvent['start_time']))) ?>
+                &middot; <?= h($revenueEvent['venue_name']) ?>, <?= h($revenueEvent['city'] . ', ' . trim($revenueEvent['state'])) ?></p>
+            <?php if ($revenueErr !== ''): ?><p class="msg err"><?= h($revenueErr) ?></p>
+            <?php else: ?>
+                <p style="font-size:1.35rem;margin:16px 0;"><b>Estimated event revenue:</b> $<?= h(number_format((float)$eventRevenue, 2)) ?></p>
+                <p class="desc">Sum of the prices of <b>all tickets listed</b> for this event, including tickets that have not been sold.</p>
+            <?php endif; ?>
+        <?php else: ?>
+            <p class="msg err"><?= h($revenueErr !== '' ? $revenueErr : 'Event not found.') ?></p>
+        <?php endif; ?>
+        <p><a class="btn" href="index.php?page=events<?= h($fq) ?>">Back to events</a></p>
+    </div></div>
+
 <?php else: ?>
     <div class="win"><h2>Find Events</h2><div class="body">
         <form method="get" action="index.php" class="row">
@@ -1680,7 +1974,8 @@ $navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'permissions' => 'Permi
                     <td><?= (int)$e['sold'] ?> / <?= (int)$e['listed'] ?></td>
                     <td><span class="badge <?= $status[0] ?>"><?= $status[1] ?></span></td>
                     <td class="act">
-                        <?php if ($tkOk): ?><a class="btn" href="index.php?page=events&tickets=<?= (int)$e['concert_id'] ?><?= h($fq) ?>">View tickets</a><?php endif; ?>
+                        <?php if ($tkOk): ?><a class="btn" href="index.php?page=events&tickets=<?= (int)$e['concert_id'] ?><?= h($fq) ?>">Tickets</a><?php endif; ?>
+                        <?php if (isManager()): ?><a class="btn" href="index.php?page=events&amp;revenue=<?= (int)$e['concert_id'] ?><?= h($fq) ?>">Revenue</a><?php endif; ?>
                         <?php if ($evWrite): ?>
                         <a class="btn" href="index.php?page=events&edit=<?= (int)$e['concert_id'] ?><?= h($fq) ?>#form">Edit</a>
                         <form method="post" action="index.php" onsubmit="return confirm('Remove event #<?= (int)$e['concert_id'] ?>, its artist lineup and its unsold tickets?');">
@@ -2413,6 +2708,281 @@ $navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'permissions' => 'Permi
         </details>
     </div></div>
     <?php endif; ?>
+<?php /* ===================== CUSTOMER PORTAL ===================== */ elseif (in_array($page, ['portal', 'bookings', 'settings', 'checkout'], true)):
+    $cid = currentCustomerId();
+    $custRow = null;
+    if ($cid > 0) {
+        $st = $rootConn->prepare(
+            "SELECT c.customer_id, c.name, c.age, c.sex, c.contact_number,
+                    rt.tier_name, rt.threshold, rt.perk
+             FROM Customer c JOIN Reward_Tier rt ON rt.tier_id = c.tier_id
+             WHERE c.customer_id = ?"
+        );
+        $st->bind_param("i", $cid); $st->execute();
+        $custRow = $st->get_result()->fetch_assoc() ?: null;
+        if (!$custRow) { unset($_SESSION['customer_id']); $cid = 0; }
+    }
+?>
+<?php if (!$custRow): ?>
+    <div class="win"><h2>Customer Login</h2><div class="body">
+        <p class="desc">Customers: enter the phone number on your member account to view events, bookings, and tickets.</p>
+        <form method="post" action="index.php" class="row">
+            <input type="hidden" name="do" value="customer_login">
+            <label>Phone number:<input type="text" name="phone" inputmode="tel" autocomplete="tel" placeholder="e.g. 8154043782" required style="width:220px;"></label>
+            <button class="btn" type="submit">Customer log in</button>
+        </form>
+        <details style="margin-top:12px;"><summary class="bigbtn">Switch to Staff Login</summary>
+            <p class="desc">Staff or manager: enter your password. Your access level will be selected automatically.</p>
+            <form method="post" action="index.php" class="row"><input type="hidden" name="do" value="staff_login">
+                <label>Staff / manager password:<input type="password" name="staff_password" autocomplete="current-password" required style="width:220px;"></label>
+                <button class="btn" type="submit">Staff log in</button>
+            </form>
+        </details>
+        <p class="hint">Phone-only sign-in does not verify ownership of the number. SMS verification is recommended before public launch.</p>
+    </div></div>
+<?php else:
+    $st = $rootConn->prepare("SELECT COUNT(*) AS n FROM Ticket t JOIN Booking b ON b.booking_id=t.booking_id WHERE b.customer_id=?");
+    $st->bind_param('i', $cid); $st->execute(); $heldCount = (int)$st->get_result()->fetch_assoc()['n'];
+    $stNext = $rootConn->prepare("SELECT tier_name, threshold FROM Reward_Tier WHERE threshold > ? ORDER BY threshold ASC LIMIT 1");
+    $stNext->bind_param('i', $heldCount); $stNext->execute(); $nextTier = $stNext->get_result()->fetch_assoc();
+?>
+    <div class="win"><h2>Welcome, <?= h($custRow['name']) ?></h2><div class="body">
+        <p class="desc">Member #<?= (int)$custRow['customer_id'] ?> &middot; <?= h($custRow['contact_number'] ?? '-') ?> &middot; Reward tier: <b><?= h($custRow['tier_name']) ?></b> &middot; Tickets purchased: <b><?= $heldCount ?></b>
+        <?php if ($nextTier): ?>&middot; <?= max(0, (int)$nextTier['threshold'] - $heldCount) ?> more for <?= h($nextTier['tier_name']) ?><?php else: ?>&middot; Top tier reached<?php endif; ?></p>
+        <?php if (!empty($custRow['perk'])): ?><p class="desc">Your perk: <?= h($custRow['perk']) ?></p><?php endif; ?>
+    </div></div>
+
+    <?php if ($page === 'portal'):
+        // Upcoming events this customer has already booked tickets for.
+        $myUpcomingSql = "SELECT c.concert_id,c.concert_date,c.start_time,v.venue_name,v.city,v.state,
+                                 GROUP_CONCAT(DISTINCT p.performer_name ORDER BY p.performer_name SEPARATOR ', ') AS artists,
+                                 COUNT(DISTINCT t.ticket_id) AS my_ticket_count
+                          FROM Booking b
+                          JOIN Ticket t ON t.booking_id=b.booking_id
+                          JOIN Concert c ON c.concert_id=t.concert_id
+                          JOIN Venue v ON v.venue_id=c.venue_id
+                          LEFT JOIN Concert_Performer cp ON cp.concert_id=c.concert_id
+                          LEFT JOIN Performer p ON p.performer_id=cp.performer_id
+                          WHERE b.customer_id=? AND c.concert_date>=CURDATE()
+                          GROUP BY c.concert_id,c.concert_date,c.start_time,v.venue_name,v.city,v.state
+                          ORDER BY c.concert_date,c.start_time";
+        $stMine = $rootConn->prepare($myUpcomingSql);
+        $stMine->bind_param('i', $cid); $stMine->execute();
+        $myUpcomingEvents = $stMine->get_result()->fetch_all(MYSQLI_ASSOC);
+        $myTicketsEventId = (int)($_GET['my_tickets'] ?? 0);
+        $ticketEventId = (int)($_GET['tickets'] ?? 0);
+        $viewingEventTickets = ($myTicketsEventId > 0 || $ticketEventId > 0);
+        $myTicketsEvent = null; $myEventTickets = [];
+        if ($myTicketsEventId > 0) {
+            $stMineEvent = $rootConn->prepare("SELECT c.concert_id,c.concert_date,c.start_time,v.venue_name,v.city,v.state,
+                    GROUP_CONCAT(DISTINCT p.performer_name ORDER BY p.performer_name SEPARATOR ', ') AS artists
+                FROM Concert c JOIN Venue v ON v.venue_id=c.venue_id
+                LEFT JOIN Concert_Performer cp ON cp.concert_id=c.concert_id
+                LEFT JOIN Performer p ON p.performer_id=cp.performer_id
+                WHERE c.concert_id=? AND c.concert_date>=CURDATE()
+                GROUP BY c.concert_id,c.concert_date,c.start_time,v.venue_name,v.city,v.state");
+            $stMineEvent->bind_param('i', $myTicketsEventId); $stMineEvent->execute();
+            $myTicketsEvent = $stMineEvent->get_result()->fetch_assoc();
+            if ($myTicketsEvent) {
+                $stMineTickets = $rootConn->prepare("SELECT t.ticket_id,t.seat_type,t.seat_num,t.price,t.ticket_status,b.booking_number
+                    FROM Ticket t JOIN Booking b ON b.booking_id=t.booking_id
+                    WHERE b.customer_id=? AND t.concert_id=?
+                    ORDER BY b.booking_number,t.ticket_id");
+                $stMineTickets->bind_param('ii', $cid, $myTicketsEventId); $stMineTickets->execute();
+                $myEventTickets = $stMineTickets->get_result()->fetch_all(MYSQLI_ASSOC);
+            }
+        }
+        $artistQ = trim((string)($_GET['artist_q'] ?? ''));
+        $cityQ = trim((string)($_GET['city_q'] ?? ''));
+        $where = ['c.concert_date >= CURDATE()']; $params = []; $types = '';
+        if ($artistQ !== '') { $where[] = 'EXISTS (SELECT 1 FROM Concert_Performer cp2 JOIN Performer p2 ON p2.performer_id=cp2.performer_id WHERE cp2.concert_id=c.concert_id AND p2.performer_name LIKE ?)'; $params[] = '%' . $artistQ . '%'; $types .= 's'; }
+        if ($cityQ !== '') { $where[] = 'v.city LIKE ?'; $params[] = '%' . $cityQ . '%'; $types .= 's'; }
+        $sql = "SELECT c.concert_id,c.concert_date,c.start_time,v.venue_name,v.city,v.state,
+                       GROUP_CONCAT(DISTINCT p.performer_name ORDER BY p.performer_name SEPARATOR ', ') AS artists,
+                       COUNT(DISTINCT CASE WHEN t.booking_id IS NULL AND t.ticket_status='Active' THEN t.ticket_id END) AS available_count
+                FROM Concert c JOIN Venue v ON v.venue_id=c.venue_id
+                LEFT JOIN Concert_Performer cp ON cp.concert_id=c.concert_id
+                LEFT JOIN Performer p ON p.performer_id=cp.performer_id
+                LEFT JOIN Ticket t ON t.concert_id=c.concert_id
+                WHERE " . implode(' AND ', $where) . " GROUP BY c.concert_id,c.concert_date,c.start_time,v.venue_name,v.city,v.state
+                ORDER BY c.concert_date,c.start_time";
+        $st = $rootConn->prepare($sql); if ($params) $st->bind_param($types, ...$params); $st->execute();
+        $upcoming = $st->get_result()->fetch_all(MYSQLI_ASSOC);
+    ?>
+    <?php if (!$viewingEventTickets): ?>
+    <div class="win"><h2>My Upcoming Events</h2><div class="body">
+        <?php if ($myTicketsEventId > 0): ?>
+            <p><a class="btn" href="index.php?page=portal">&lt; Back to dashboard</a></p>
+            <?php if (!$myTicketsEvent || !$myEventTickets): ?>
+                <p class="desc">No upcoming tickets were found for this event in your bookings.</p>
+            <?php else: ?>
+                <p class="desc"><b><?= h($myTicketsEvent['artists'] ?: 'Concert') ?></b> &middot; <?= h(date('D, M j, Y', strtotime($myTicketsEvent['concert_date']))) ?> at <?= h(date('g:i A', strtotime($myTicketsEvent['start_time']))) ?><br><?= h($myTicketsEvent['venue_name']) ?> &middot; <?= h($myTicketsEvent['city'] . ', ' . trim($myTicketsEvent['state'])) ?></p>
+                <div class="sunken"><table class="grid"><tr><th>Booking #</th><th>Ticket #</th><th>Type</th><th>Seat</th><th>Price paid</th><th>Status</th></tr>
+                    <?php foreach ($myEventTickets as $ownedTicket): ?>
+                        <tr><td><?= (int)$ownedTicket['booking_number'] ?></td><td><?= (int)$ownedTicket['ticket_id'] ?></td><td><?= h($ownedTicket['seat_type']) ?></td><td><?= cell($ownedTicket['seat_num']) ?></td><td>$<?= h(number_format((float)$ownedTicket['price'], 2)) ?></td><td><?= h($ownedTicket['ticket_status']) ?></td></tr>
+                    <?php endforeach; ?>
+                </table></div>
+            <?php endif; ?>
+        <?php elseif (!$myUpcomingEvents): ?>
+            <p class="desc">You don't have tickets for any upcoming events yet. Browse the events below to find your next show.</p>
+        <?php else: ?>
+            <?php foreach ($myUpcomingEvents as $myEvent): ?>
+                <div class="win"><h2><?= h($myEvent['artists'] ?: 'Concert') ?> :: <?= h(date('D, M j, Y', strtotime($myEvent['concert_date']))) ?></h2><div class="body">
+                    <p class="desc"><b><?= h($myEvent['venue_name']) ?></b> &middot; <?= h($myEvent['city'] . ', ' . trim($myEvent['state'])) ?> &middot; <?= h(date('g:i A', strtotime($myEvent['start_time']))) ?></p>
+                    <p><b><?= (int)$myEvent['my_ticket_count'] ?> ticket(s) booked</b></p>
+                    <a class="btn" href="index.php?page=portal&amp;my_tickets=<?= (int)$myEvent['concert_id'] ?>">View tickets</a>
+                </div></div>
+            <?php endforeach; ?>
+        <?php endif; ?>
+    </div></div>
+    <?php endif; ?>
+
+    <div class="win"><h2>Discover Upcoming Events</h2><div class="body">
+        <?php if (!$viewingEventTickets): ?>
+        <form method="get" action="index.php" class="row" style="margin-bottom:8px;">
+            <input type="hidden" name="page" value="portal">
+            <label>Artist<input type="text" name="artist_q" value="<?= h($artistQ) ?>" placeholder="Search artist" style="width:180px;"></label>
+            <label>City<input type="text" name="city_q" value="<?= h($cityQ) ?>" placeholder="Search city" style="width:180px;"></label>
+            <button class="btn">Search events</button><a class="btn" href="index.php?page=portal">Clear</a>
+        </form>
+        <?php endif; ?>
+        <?php if ($ticketEventId > 0):
+            $st = $rootConn->prepare("SELECT c.concert_id,c.concert_date,c.start_time,v.venue_name,v.city,v.state,
+                       GROUP_CONCAT(DISTINCT p.performer_name ORDER BY p.performer_name SEPARATOR ', ') AS artists
+                FROM Concert c JOIN Venue v ON v.venue_id=c.venue_id
+                LEFT JOIN Concert_Performer cp ON cp.concert_id=c.concert_id
+                LEFT JOIN Performer p ON p.performer_id=cp.performer_id
+                WHERE c.concert_id=? AND c.concert_date>=CURDATE()
+                GROUP BY c.concert_id,c.concert_date,c.start_time,v.venue_name,v.city,v.state");
+            $st->bind_param('i',$ticketEventId); $st->execute(); $ticketEvent = $st->get_result()->fetch_assoc();
+            $availableTickets = [];
+            if ($ticketEvent) {
+                $stT = $rootConn->prepare("SELECT ticket_id,seat_type,seat_num,price FROM Ticket WHERE concert_id=? AND booking_id IS NULL AND ticket_status='Active' ORDER BY FIELD(seat_type,'Regular','VIP','Floor'),price,ticket_id");
+                $stT->bind_param('i',$ticketEventId); $stT->execute(); $availableTickets = $stT->get_result()->fetch_all(MYSQLI_ASSOC);
+            }
+        ?>
+            <p><a class="btn" href="index.php?page=portal<?= ($artistQ !== '' || $cityQ !== '') ? '&amp;artist_q='.urlencode($artistQ).'&amp;city_q='.urlencode($cityQ) : '' ?>">&lt; Back to events</a></p>
+            <?php if (!$ticketEvent): ?>
+                <div class="win"><h2>Event unavailable</h2><div class="body"><p>This event could not be found or is no longer upcoming.</p></div></div>
+            <?php else: ?>
+                <div class="win"><h2><?= h($ticketEvent['artists'] ?: 'Concert') ?> :: <?= h(date('D, M j, Y', strtotime($ticketEvent['concert_date']))) ?></h2><div class="body">
+                    <p class="desc"><b><?= h($ticketEvent['venue_name']) ?></b> &middot; <?= h($ticketEvent['city'] . ', ' . trim($ticketEvent['state'])) ?> &middot; <?= h(date('g:i A', strtotime($ticketEvent['start_time']))) ?></p>
+                    <?php if ($availableTickets): $canBook = custCan('book'); ?>
+                    <?php if ($canBook): ?><form method="post" action="index.php">
+                        <input type="hidden" name="do" value="customer_checkout_preview"><input type="hidden" name="concert_id" value="<?= $ticketEventId ?>"><?php endif; ?>
+                        <div class="sunken"><table class="grid"><tr><?php if ($canBook): ?><th>Select</th><?php endif; ?><th>Ticket</th><th>Seat</th><th>Price</th></tr>
+                        <?php foreach ($availableTickets as $ticket): ?><tr>
+                            <?php if ($canBook): ?><td><input type="checkbox" name="ticket_ids[]" value="<?= (int)$ticket['ticket_id'] ?>"></td><?php endif; ?>
+                            <td><?= h($ticket['seat_type']) ?></td><td><?= cell($ticket['seat_num']) ?></td><td>$<?= h(number_format((float)$ticket['price'],2)) ?></td>
+                        </tr><?php endforeach; ?></table></div>
+                        <?php if ($canBook): ?>
+                        <div class="row" style="margin-top:8px;"><button class="btn" type="submit">Purchase selected tickets</button></div>
+                        <p class="hint">You'll review your tier discount, order total, and intended payment method on the next page. No payment will be processed.</p>
+                    </form><?php endif; ?>
+                    <?php else: ?><p class="hint">This event is sold out. There are currently no available tickets.</p><?php endif; ?>
+                </div></div>
+            <?php endif; ?>
+        <?php else: ?>
+            <?php if (!$upcoming): ?><p>No upcoming events match your search.</p><?php endif; ?>
+            <?php foreach ($upcoming as $ev): ?>
+            <div class="win"><h2><?= h($ev['artists'] ?: 'Concert') ?> :: <?= h(date('D, M j, Y', strtotime($ev['concert_date']))) ?></h2><div class="body">
+                <p class="desc"><b><?= h($ev['venue_name']) ?></b> &middot; <?= h($ev['city'] . ', ' . trim($ev['state'])) ?> &middot; <?= h(date('g:i A', strtotime($ev['start_time']))) ?></p>
+                <p><b><?= (int)$ev['available_count'] > 0 ? (int)$ev['available_count'] . ' ticket(s) available' : 'Sold out' ?></b></p>
+                <a class="btn" href="index.php?page=portal&amp;tickets=<?= (int)$ev['concert_id'] ?><?= ($artistQ !== '' || $cityQ !== '') ? '&amp;artist_q='.urlencode($artistQ).'&amp;city_q='.urlencode($cityQ) : '' ?>">View tickets</a>
+            </div></div>
+            <?php endforeach; ?>
+        <?php endif; ?>
+    </div></div>
+    <?php elseif ($page === 'checkout'):
+        $pending = $_SESSION['pending_customer_checkout'] ?? [];
+        $checkoutConcertId = (int)($pending['concert_id'] ?? 0);
+        $checkoutTicketIds = array_values(array_unique(array_filter(array_map('intval', (array)($pending['ticket_ids'] ?? [])), fn($v) => $v > 0)));
+        $checkoutEvent = null; $checkoutTickets = []; $checkoutSubtotal = 0.0;
+        if ($checkoutConcertId > 0 && $checkoutTicketIds) {
+            $st = $rootConn->prepare("SELECT c.concert_id,c.concert_date,c.start_time,v.venue_name,v.city,v.state,GROUP_CONCAT(DISTINCT p.performer_name ORDER BY p.performer_name SEPARATOR ', ') AS artists FROM Concert c JOIN Venue v ON v.venue_id=c.venue_id LEFT JOIN Concert_Performer cp ON cp.concert_id=c.concert_id LEFT JOIN Performer p ON p.performer_id=cp.performer_id WHERE c.concert_id=? AND c.concert_date>=CURDATE() GROUP BY c.concert_id,c.concert_date,c.start_time,v.venue_name,v.city,v.state");
+            $st->bind_param('i',$checkoutConcertId); $st->execute(); $checkoutEvent = $st->get_result()->fetch_assoc();
+            if ($checkoutEvent) {
+                $marks = implode(',', array_fill(0, count($checkoutTicketIds), '?'));
+                $st = $rootConn->prepare("SELECT ticket_id,seat_type,seat_num,price FROM Ticket WHERE concert_id=? AND booking_id IS NULL AND ticket_status='Active' AND ticket_id IN ($marks) ORDER BY ticket_id");
+                $params = array_merge([$checkoutConcertId], $checkoutTicketIds);
+                $st->bind_param('i' . str_repeat('i', count($checkoutTicketIds)), ...$params); $st->execute();
+                $checkoutTickets = $st->get_result()->fetch_all(MYSQLI_ASSOC);
+            }
+        }
+        if (!$checkoutEvent || count($checkoutTickets) !== count($checkoutTicketIds)) {
+            unset($_SESSION['pending_customer_checkout']);
+        } else {
+            foreach ($checkoutTickets as $checkoutTicket) $checkoutSubtotal += (float)$checkoutTicket['price'];
+        }
+        $checkoutDiscountPercent = customerTierDiscountPercent($custRow['perk'] ?? '');
+        $checkoutDiscountAmount = round($checkoutSubtotal * $checkoutDiscountPercent / 100, 2);
+        $checkoutTotal = max(0, round($checkoutSubtotal - $checkoutDiscountAmount, 2));
+    ?>
+    <div class="win"><h2>Review Your Order</h2><div class="body">
+        <?php if (!$checkoutEvent || count($checkoutTickets) !== count($checkoutTicketIds)): ?>
+            <p class="desc">Your selected tickets are no longer available or your checkout has expired. Please return to the event list and select tickets again.</p>
+            <a class="btn" href="index.php?page=portal">Browse events</a>
+        <?php else: ?>
+            <p class="desc"><b><?= h($checkoutEvent['artists'] ?: 'Concert') ?></b> &middot; <?= h(date('D, M j, Y',strtotime($checkoutEvent['concert_date']))) ?> at <?= h(date('g:i A',strtotime($checkoutEvent['start_time']))) ?><br><?= h($checkoutEvent['venue_name']) ?> &middot; <?= h($checkoutEvent['city'].', '.trim($checkoutEvent['state'])) ?></p>
+            <div class="sunken"><table class="grid"><tr><th>Ticket</th><th>Seat</th><th>Price</th></tr>
+                <?php foreach ($checkoutTickets as $checkoutTicket): ?><tr><td><?= h($checkoutTicket['seat_type']) ?></td><td><?= cell($checkoutTicket['seat_num']) ?></td><td>$<?= h(number_format((float)$checkoutTicket['price'],2)) ?></td></tr><?php endforeach; ?>
+            </table></div>
+            <div style="max-width:420px;margin:12px 0 4px auto;">
+                <div class="row" style="justify-content:space-between;"><span>Subtotal</span><b>$<?= h(number_format($checkoutSubtotal,2)) ?></b></div>
+                <div class="row" style="justify-content:space-between;"><span><?= h($custRow['tier_name']) ?> tier discount (<?= h(number_format($checkoutDiscountPercent,2)) ?>%)</span><b>−$<?= h(number_format($checkoutDiscountAmount,2)) ?></b></div>
+                <hr><div class="row" style="justify-content:space-between;font-size:1.15em;"><b>Total due</b><b>$<?= h(number_format($checkoutTotal,2)) ?></b></div>
+            </div>
+            <p class="hint">Your reward-tier discount is calculated automatically from your member tier. This is a class-project demo: no payment is charged or card details collected.</p>
+            <form method="post" action="index.php" style="margin-top:12px;">
+                <input type="hidden" name="do" value="customer_purchase">
+                <label>Confirm intended payment method
+                    <select name="payment_method" required style="min-width:220px;"><option value="">Choose method</option><option>Card</option><option>Visa</option><option>MasterCard</option><option>Apple Pay</option><option>CashApp</option><option>Paypal</option></select>
+                </label>
+                <div class="row" style="margin-top:10px;"><button class="btn" type="submit" onclick="return confirm('Confirm this demo booking? No payment will be processed.');">Confirm booking</button><a class="btn" href="index.php?page=portal&amp;tickets=<?= $checkoutConcertId ?>">Back to tickets</a></div>
+            </form>
+        <?php endif; ?>
+    </div></div>
+    <?php elseif ($page === 'bookings'):
+        $st = $rootConn->prepare("SELECT b.booking_id,b.booking_number,b.purchase_date,b.payment_method,
+                    COUNT(t.ticket_id) AS ticket_count,CASE WHEN COALESCE(b.total_amount,0) > 0 THEN b.total_amount ELSE COALESCE(SUM(t.price),0) END AS total
+             FROM Booking b LEFT JOIN Ticket t ON t.booking_id=b.booking_id
+             WHERE b.customer_id=? GROUP BY b.booking_id,b.booking_number,b.purchase_date,b.payment_method
+             ORDER BY b.purchase_date DESC,b.booking_id DESC");
+        $st->bind_param('i',$cid); $st->execute(); $bookings = $st->get_result()->fetch_all(MYSQLI_ASSOC);
+        $st = $rootConn->prepare("SELECT b.booking_number,b.purchase_date,t.ticket_id,t.seat_type,t.seat_num,t.price,t.ticket_status,
+                    c.concert_date,c.start_time,v.venue_name,v.city,v.state,
+                    GROUP_CONCAT(DISTINCT p.performer_name ORDER BY p.performer_name SEPARATOR ', ') AS artists
+             FROM Booking b JOIN Ticket t ON t.booking_id=b.booking_id
+             JOIN Concert c ON c.concert_id=t.concert_id JOIN Venue v ON v.venue_id=c.venue_id
+             LEFT JOIN Concert_Performer cp ON cp.concert_id=c.concert_id LEFT JOIN Performer p ON p.performer_id=cp.performer_id
+             WHERE b.customer_id=? GROUP BY b.booking_number,b.purchase_date,t.ticket_id,t.seat_type,t.seat_num,t.price,t.ticket_status,c.concert_date,c.start_time,v.venue_name,v.city,v.state
+             ORDER BY b.purchase_date DESC,c.concert_date,t.ticket_id");
+        $st->bind_param('i',$cid); $st->execute(); $history = $st->get_result()->fetch_all(MYSQLI_ASSOC);
+    ?>
+    <div class="win"><h2>Booking History</h2><div class="body"><div class="sunken"><table class="grid">
+        <tr><th>Booking #</th><th>Purchased</th><th>Payment method</th><th>Tickets</th><th>Total</th></tr>
+        <?php foreach ($bookings as $b): ?><tr><td><?= (int)$b['booking_number'] ?></td><td><?= $b['purchase_date'] ? h(date('M j, Y g:i A',strtotime($b['purchase_date']))) : '-' ?></td><td><?= cell($b['payment_method']) ?></td><td><?= (int)$b['ticket_count'] ?></td><td>$<?= h(number_format((float)$b['total'],2)) ?></td></tr><?php endforeach; ?>
+        <?php if (!$bookings): ?><tr><td colspan="5">You have no bookings yet.</td></tr><?php endif; ?>
+    </table></div></div></div>
+    <div class="win"><h2>Booked Tickets</h2><div class="body"><div class="sunken"><table class="grid">
+        <tr><th>Booking #</th><th>Event</th><th>Date</th><th>Venue</th><th>Location</th><th>Ticket</th><th>Seat</th><th>Price</th><th>Status</th></tr>
+        <?php foreach ($history as $t): ?><tr><td><?= (int)$t['booking_number'] ?></td><td><?= h($t['artists'] ?: 'Concert') ?></td><td><?= h(date('M j, Y',strtotime($t['concert_date']))) ?> <?= h(date('g:i A',strtotime($t['start_time']))) ?></td><td><?= h($t['venue_name']) ?></td><td><?= h($t['city'].', '.trim($t['state'])) ?></td><td><?= h($t['seat_type']) ?></td><td><?= cell($t['seat_num']) ?></td><td>$<?= h(number_format((float)$t['price'],2)) ?></td><td><?= h($t['ticket_status']) ?></td></tr><?php endforeach; ?>
+        <?php if (!$history): ?><tr><td colspan="9">No booked tickets to display.</td></tr><?php endif; ?>
+    </table></div></div></div>
+    <?php else: ?>
+    <div class="win"><h2>Settings</h2><div class="body">
+        <p class="desc">Your phone number is what you use to log in. Current number: <b><?= h($custRow['contact_number'] ?? '-') ?></b></p>
+        <?php if (custCan('phone')): ?>
+        <form method="post" action="index.php" class="row">
+            <input type="hidden" name="do" value="customer_update_phone">
+            <label>New phone number:<input type="text" name="phone" inputmode="tel" autocomplete="tel" maxlength="20" placeholder="e.g. 815 404 3782" required style="width:220px;"></label>
+            <button class="btn" type="submit">Change phone number</button>
+        </form>
+        <p class="hint">A number that another member already uses can't be taken.</p>
+        <?php endif; ?>
+    </div></div>
+    <?php endif; ?>
+<?php endif; ?>
 
 <?php /* ===================== BLOCKED (staff: nothing to show) ===================== */ elseif ($page === 'blocked'): ?>
 
@@ -2428,7 +2998,7 @@ $navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'permissions' => 'Permi
 ?>
     <?php if (!$staffExists): ?><div class="msg err">The staff database user <b><?= h($STAFF_DB['user']) ?></b> doesn't exist yet. Re-import the .sql file to create it, then set permissions here.</div><?php endif; ?>
     <div class="win"><h2>Staff permissions</h2><div class="body">
-        <p class="desc">Choose which pages <b>staff</b> get, and what they can do with each table and view. <b>Read</b> = look only. <b>Read &amp; write</b> = add, edit and remove rows. Views are read-only. This sets the real MySQL permissions of <code><?= h($STAFF_DB['user']) ?></code>, so it applies everywhere. Managers always have full access.</p>
+        <p class="desc">Choose which pages <b>staff</b> get and what customers can do, plus what staff can do with each table and view. <b>Read</b> = look only. <b>Read &amp; write</b> = add, edit and remove rows. Views are read-only. This sets the real MySQL permissions of <code><?= h($STAFF_DB['user']) ?></code>, so it applies everywhere. Managers always have full access.</p>
         <form method="post" action="index.php">
             <h3 style="margin:0 0 4px;">Pages</h3>
             <p class="desc">Which pages appear in the staff menu. <b>View only</b> hides the add / edit / remove options. A page also needs the table permissions listed under "Needs" (below).</p>
@@ -2454,6 +3024,13 @@ $navAdmin = ['home' => 'Overview', 'tables' => 'Tables', 'permissions' => 'Permi
                     </tr>
                 <?php endforeach; ?>
             </table></div>
+            <h3 style="margin:0 0 4px;">Customers</h3>
+            <p class="desc">What <b>customers</b> (members who log in with their phone number) can do. Everything is on by default. Their dashboard and event list are always available.</p>
+            <div class="sunken" style="max-height:none; margin-bottom:8px; padding:4px 8px;">
+                <?php foreach ($CUST_FEATURES as $fk => $fl): ?>
+                    <div><label><input type="checkbox" name="cust[<?= h($fk) ?>]" value="1" <?= custCan($fk) ? 'checked' : '' ?>> <?= h($fl) ?></label></div>
+                <?php endforeach; ?>
+            </div>
             <h3 style="margin:0 0 4px;">Tables &amp; views</h3>
             <div class="sunken" style="max-height:none;"><table class="grid">
                 <tr><th>Relation</th><th>Type</th><th>No access</th><th>Read</th><th>Read &amp; write</th><th>Used by</th></tr>
