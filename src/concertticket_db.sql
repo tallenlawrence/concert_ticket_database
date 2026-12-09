@@ -56,7 +56,7 @@ customer_id INT AUTO_INCREMENT PRIMARY KEY,
 name VARCHAR(100) NOT NULL,
 age INT,
 sex VARCHAR(100),
-contact_number VARCHAR(100),
+contact_number VARCHAR(100) UNIQUE,
 tier_id INT NOT NULL,
 FOREIGN KEY (tier_id) REFERENCES Reward_Tier(tier_id)
 );
